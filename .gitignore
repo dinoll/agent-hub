@@ -1,0 +1,8 @@
+.uploads/
+node_modules/
+*.log
+*.pid
+*.token
+.env*
+.DS_Store
+dist/

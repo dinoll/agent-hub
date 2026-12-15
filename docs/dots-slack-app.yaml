@@ -1,0 +1,16 @@
+# Slack app for the AIGIT ↔ ChatGPT Dots bridge.
+# api.slack.com/apps → Create New App → From a manifest → paste this → Install to Workspace → copy the "User OAuth Token" (xoxp-…).
+display_information:
+  name: AIGIT Dots bridge
+  description: Lets AIGIT send your messages to your ChatGPT dot in a Slack DM and read its replies.
+oauth_config:
+  scopes:
+    user:
+      - chat:write
+      - im:history
+      - im:read
+      - users:read
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

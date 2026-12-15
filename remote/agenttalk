@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""에이지트(AIGIT) 참가자·소집 명령(표준 라이브러리만). 명령 이름은 aigit, 옛 이름 agenttalk도 같은 파일(12-01). 서버는 이 컴퓨터의 127.0.0.1, 다른 컴퓨터는 SSH 통로로 같은 주소.
+참가자: agenttalk wait <초대코드> | agenttalk say <초대코드>(글은 표준 입력) | agenttalk pass <초대코드> | agenttalk leave <초대코드>
+플러그인: aigit rooms | new <에이전트,…> [첫 글] | post <방> <글> | read <방> [번호] [초] | join <방> | out <방> | mcp(MCP 서버)
+소집:   agenttalk open | desk(소집 담당: 화면에서 연 대화방의 초대를 기다림) | peers | show <방> | tell <방> <글> | end <방>
+say·pass는 글을 올린 뒤 다음 차례나 대화방 끝까지 이어서 기다린다(백그라운드로 실행)."""
+import http.client, json, os, subprocess, sys, time, urllib.request, urllib.error, uuid
+HOME = os.environ.get("AGENTTALK_HOME") or os.path.expanduser("~/.agenttalk"); PORT = int(os.environ.get("AGENTTALK_PORT", "48610"))
+
+def req(method, path, body=None, port=PORT, token="", timeout=40):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"content-type": "application/json", "x-agenttalk": token})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=timeout) as x:
+            return json.load(x)
+    except urllib.error.HTTPError as e:
+        try: m = json.load(e).get("error")
+        except Exception: m = str(e)
+        sys.exit(f"에이지트 오류: {m}")
+
+def send(port, room, token, act, body):
+    body["req"] = uuid.uuid4().hex  # 응답이 사라져도 같은 번호로 다시 보내 두 번 올라가지 않는다
+    for i in range(60):
+        try: return req("POST", f"/api/rooms/{room}/{act}", body, port, token)
+        except (OSError, ValueError, http.client.HTTPException): time.sleep(min(5, 1 + i))
+    sys.exit("에이지트: 대화방 서버와 연결이 끊겨 글이 올라가지 않았습니다.")
+
+def wait(port, room, token):
+    fails = 0
+    while True:
+        try:
+            j = req("GET", f"/api/rooms/{room}/wait", port=port, token=token); fails = 0
+        except (OSError, ValueError, http.client.HTTPException):
+            fails += 1
+            if fails > 120: sys.exit("에이지트: 대화방 서버와 연결이 끊겼습니다. 회의에서 빠진 것으로 보고 하던 일로 돌아가세요.")
+            time.sleep(5); continue
+        if j["state"] != "wait":
+            print(j["text"]); return
+
+def owner(method, path, body=None):
+    up()
+    return req(method, path, body, token=open(os.path.join(HOME, "owner.token")).read().strip(), timeout=90)
+
+def up():
+    def alive():  # 우리 서버인지 이름까지 확인한 뒤에만 열쇠를 보낸다
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{PORT}/api/hello", timeout=2) as x:
+                return json.load(x).get("app") == "agenttalk"
+        except Exception: return False
+    if alive(): return
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    here = os.path.dirname(os.path.realpath(__file__))
+    subprocess.Popen(["node", os.path.join(here, "server.mjs")], stdin=subprocess.DEVNULL,
+        stdout=open(os.path.join(HOME, "server.log"), "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(50):
+        if alive(): return
+        time.sleep(.1)
+    sys.exit("대화방 서버가 뜨지 않았습니다: ~/.agenttalk/server.log")
+
+def show_invites(l):
+    owner("POST", "/api/desk", {"got": [{"room": x["room"], "pid": x["pid"]} for x in l]})
+    print("아래 초대를 한 통씩, message를 글자 그대로 보내세요. 받는 세션이 자기 자신이면 보내지 말고 안내대로 직접 들어오세요.")
+    print("- 「앱」 줄: mcp__ccd_session_mgmt__send_message(session_id=to, message) — 쉬는 세션도 깨우고 권한 모드가 달라도 보류되지 않습니다.")
+    print("- 「원격」·「이름」 줄: SendMessage(to, message).")
+    for x in l: print(f"\n===== {dict(app='앱', bridge='원격').get(x.get('via'), '이름')} to: {x['to']}  ({x['name']})\n{x['message']}\n=====")
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"): print(__doc__); return
+    c = a[0]
+    if c in ("wait", "say", "pass", "leave"):
+        if len(a) < 2 or a[1].count(".") != 2: sys.exit("초대코드가 필요합니다")
+        port, room, token = a[1].split("."); port = int(port)
+        once = "--once" in a; a = [x for x in a if x != "--once"]   # 오르카 참가자: 올리고 바로 끝(차례는 서버가 오르카 메시지로 다시 알림)
+        if c == "say":
+            text = " ".join(a[2:]) or sys.stdin.read()
+            if not text.strip(): sys.exit("글이 비었습니다")
+            send(port, room, token, "say", {"text": text})
+        elif c != "wait": send(port, room, token, c, {})
+        if c != "leave" and not once: wait(port, room, token)
+        elif once: print("올렸습니다.")
+    elif c in ("rooms", "new", "post", "read", "join", "out", "mcp"):
+        # 플러그인 명령(12-01): 터미널에서 방 목록·새 방·말하기·읽기. 같은 일을 하는 MCP 서버(mcp.mjs)를 그대로 부른다
+        mj = os.path.join(os.path.dirname(os.path.realpath(__file__)), "mcp.mjs")
+        if c == "mcp": os.execvp("node", ["node", mj])
+        if c == "rooms": tool, args = "aigit_rooms", {}
+        elif c == "new":
+            if len(a) < 2: sys.exit("aigit new <에이전트,에이전트> [첫 글]")
+            tool, args = "aigit_open", {"agents": [x.strip() for x in a[1].split(",") if x.strip()], **({"message": " ".join(a[2:])} if len(a) > 2 else {})}
+        elif c == "post":
+            if len(a) < 3: sys.exit("aigit post <방> <글>")
+            tool, args = "aigit_say", {"room": a[1], "text": " ".join(a[2:])}
+        elif c == "read":
+            if len(a) < 2: sys.exit("aigit read <방> [글 번호 뒤] [기다릴 초]")
+            tool, args = "aigit_read", {"room": a[1], **({"after": int(a[2])} if len(a) > 2 else {}), **({"wait_seconds": int(a[3])} if len(a) > 3 else {})}
+        elif c == "join": tool, args = "aigit_join", {"room": a[1]}
+        else: tool, args = "aigit_leave", {"room": a[1]}
+        env = dict(os.environ, AIGIT_CLIENT=os.environ.get("AIGIT_CLIENT", "terminal"))
+        r = subprocess.run(["node", mj, "call", tool, json.dumps(args, ensure_ascii=False)], env=env)
+        sys.exit(r.returncode)
+    elif c == "open":
+        up(); u = f"http://127.0.0.1:{PORT}/#" + open(os.path.join(HOME, "owner.token")).read().strip()
+        subprocess.run(["open", u])
+    elif c == "desk":
+        fails = 0
+        while True:
+            try: l = owner("GET", "/api/desk")["invites"]; fails = 0
+            except OSError:
+                fails += 1
+                if fails > 20: sys.exit("대화방 서버와 연결이 끊겼습니다")
+                time.sleep(3); continue
+            if l:
+                show_invites(l); print("\n다 보냈으면 agenttalk desk를 다시 백그라운드로 실행하세요."); return
+    elif c == "peers":
+        for m in owner("GET", "/api/peers")["machines"]:
+            print(f"[{m['id']}] {m['error'] or ''}")
+            for s in m["sessions"]: print(f"  {s['name']}  ({s['status']})")
+    elif c == "show":
+        r = owner("GET", f"/api/rooms/{a[1]}")
+        print(r.get("title") or r["topic"], "·", r["status"], "· 진행자:", r.get("modName") or "-", "· 차례:", r["turnName"] or "-")
+        if r.get("goal"): print("목표:", r["goal"])
+        for p in r["people"]: print(f"  {p['name']}@{p['machine']}: {p['state']} {p.get('error') or ''}")
+        for m in r["messages"]: print(f"[{m['from']}] {m['text']}")
+    elif c == "tell": owner("POST", f"/api/rooms/{a[1]}/tell", {"text": " ".join(a[2:])})
+    elif c == "end": owner("POST", f"/api/rooms/{a[1]}/end", {})
+    else: sys.exit(__doc__)
+main(sys.argv[1:])

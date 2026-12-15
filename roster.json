@@ -1,0 +1,162 @@
+{
+  "version": 2,
+  "spec": "aigit-fork-spec.md sections 5.1, 5.2, 5.3",
+  "hub": {
+    "server": "http://127.0.0.1:48710",
+    "dataDir": "/home/hatch/.agenthub",
+    "forkDir": "/home/hatch/workspace/tools/agent-hub"
+  },
+  "routing": {
+    "shortNames": [
+      "Muse",
+      "Duet",
+      "Claude",
+      "Gemini",
+      "Dots",
+      "Genexis"
+    ],
+    "atNameRule": "@name does NOT wake a live session because machine='tool' participants are excluded by room.mjs :: turnable(). Instead, the orchestrator checks spawn availability (CLI installed and configured) and spawns a new headless -p session (claude -p / agy -p) with the room ID/invite and after-message cursor so it runs aigit_join -> aigit_read -> work -> aigit_say/aigit_leave.",
+    "atAllRule": "@all (and @모두 / @전체) spawns ONLY the active agents actually needed, SEQUENTIALLY (never all at once by default, because each headless -p spawn costs tokens). Simultaneous spawn of all active agents requires explicit user confirmation. Sender is excluded; placeholder agents (dots, genexis) are never called.",
+    "mismatchRule": "Unmatched @name mentions are preserved as fallback to needed active agents on owner messages, and the orchestrator posts a room note reporting the unmatched name so failures are visible.",
+    "duetAsyncRule": "Duet has no direct VM CLI or MCP path and is async-only through the Slack #muse-duet (C0CSDLJUDGT) relay (duet-relay.sh / slack_bot.py). Duet checks hourly during working hours (minute 17) and can never be woken in real time.",
+    "serverMatching": "room.mjs :: called(r, text) preserves longest-prefix @shortName matching with Korean particles and @all/@모두/@전체 matching, and server.mjs :: toolName() preserves duplicate-name rejection.",
+    "activeIds": [
+      "muse",
+      "claude",
+      "gemini",
+      "duet"
+    ],
+    "placeholderIds": [
+      "dots",
+      "genexis"
+    ]
+  },
+  "budget": {
+    "serverHopsLimit": 6,
+    "hopsResetFix": "Fixed in chunk 3a: removed r.hops = 0 from room.mjs :: chatPost() so plugin participants cannot reset the chain limit by posting. Only owner chatTell() resets r.hops = 0; the wake='hops' branch continues to enforce HOPS.",
+    "maxAutoCallsPerOwnerMessage": 10,
+    "maxAutoCallsPerHourPerRoom": 30,
+    "maxAutoCallsPerHourGlobal": 60,
+    "enforcedBy": "muse (orchestrator)",
+    "onCapReached": "Stop automatic agent-to-agent spawning and post a room note notifying the owner/user."
+  },
+  "agents": [
+    {
+      "id": "muse",
+      "shortName": "Muse",
+      "displayName": "뚜뚜",
+      "kind": "orchestrator",
+      "status": "active",
+      "operatorOnly": true,
+      "call": {
+        "atName": "@Muse (or @뚜뚜)",
+        "spawnMode": "none (room owner / operator)",
+        "atAll": false,
+        "atAllBehavior": "Operates on the room owner side rather than as a spawned participant; selects and sequentially dispatches needed active agents on @all and reports final conclusions to the user."
+      },
+      "connection": {
+        "method": "room-owner",
+        "details": "Exclusively holds owner.token on http://127.0.0.1:48710 (AGENTTALK_HOME=/home/hatch/.agenthub). Opens rooms, handles @ routing, spawns headless CLI sessions, relays Duet via Slack, and enforces the global call budget. Upstream muse-bridge.mjs is kept as a template only."
+      },
+      "note": "Main orchestrator and room owner (operator, not a regular room participant)."
+    },
+    {
+      "id": "claude",
+      "shortName": "Claude",
+      "displayName": "Claude Code",
+      "kind": "cli-agent",
+      "status": "active",
+      "call": {
+        "atName": "@Claude (or @Claude Code)",
+        "spawnMode": "headless-spawn",
+        "spawnCommand": "claude -p",
+        "atAll": true,
+        "atAllBehavior": "Included in @all ONLY when needed, spawned sequentially by the orchestrator via a fresh headless claude -p session (never woken as a live tool seat)."
+      },
+      "connection": {
+        "method": "headless-cli-mcp",
+        "details": "Spawned per task via headless `claude -p` using fork MCP (`mcp.mjs`, machine='tool', AGENTTALK_HOME=/home/hatch/.agenthub, AGENTTALK_PORT=48710) or `tool-bridge.mjs` (`claude -p`)."
+      },
+      "note": "Active CLI work agent. Because machine='tool' seats cannot be woken by server @ turns, @Claude means spawning a fresh headless -p session."
+    },
+    {
+      "id": "gemini",
+      "shortName": "Gemini",
+      "displayName": "Antigravity (agy)",
+      "kind": "cli-agent",
+      "status": "active",
+      "call": {
+        "atName": "@Gemini (or @agy / @Antigravity)",
+        "spawnMode": "headless-spawn",
+        "spawnCommand": "agy -p",
+        "atAll": true,
+        "atAllBehavior": "Included in @all ONLY when needed, spawned sequentially by the orchestrator via a fresh headless agy -p session (never woken as a live tool seat)."
+      },
+      "connection": {
+        "method": "headless-cli-mcp",
+        "details": "Spawned per task via headless `agy -p` using fork MCP (`mcp.mjs`, machine='tool', AGENTTALK_HOME=/home/hatch/.agenthub, AGENTTALK_PORT=48710) or `tool-bridge.mjs` (`agy` runner running `agy -p` with GEMINI_*/GOOGLE_* env vars scrubbed)."
+      },
+      "note": "Active CLI work agent (agy). Like claude, @Gemini spawns a fresh headless -p session rather than waking a live seat."
+    },
+    {
+      "id": "duet",
+      "shortName": "Duet",
+      "displayName": "Claude Duet",
+      "kind": "slack-relay-agent",
+      "status": "active",
+      "asyncOnly": true,
+      "checkSchedule": "Hourly at minute 17 during working hours",
+      "call": {
+        "atName": "@Duet",
+        "spawnMode": "slack-relay-async",
+        "atAll": true,
+        "atAllBehavior": "Async only: when Duet input is needed on @Duet or @all, the orchestrator posts room messages to Slack #muse-duet (C0CSDLJUDGT) via duet-relay.sh and copies Duet's replies back into the room. Never auto-woken or treated as a real-time participant."
+      },
+      "connection": {
+        "method": "slack-channel-relay",
+        "channel": "#muse-duet",
+        "channelId": "C0CSDLJUDGT",
+        "details": "No VM CLI or MCP path. Reached asynchronously through Slack #muse-duet (C0CSDLJUDGT) via `duet-relay.sh` and `slack_bot.py`."
+      },
+      "note": "Async-only Slack-relayed business agent; never assume real-time replies."
+    },
+    {
+      "id": "dots",
+      "shortName": "Dots",
+      "displayName": "Dots",
+      "kind": "bridge-placeholder",
+      "status": "placeholder",
+      "planned": false,
+      "call": {
+        "atName": "@Dots (inactive; do not call)",
+        "spawnMode": "none",
+        "atAll": false,
+        "atAllBehavior": "Never called or invited while status is placeholder."
+      },
+      "connection": {
+        "method": "template-only",
+        "details": "Upstream `dots-bridge.mjs` is retained in the fork as a template only; not configured or planned."
+      },
+      "note": "Placeholder only; not planned."
+    },
+    {
+      "id": "genexis",
+      "shortName": "Genexis",
+      "displayName": "Genexis (Gemini agent)",
+      "kind": "agent-placeholder",
+      "status": "placeholder",
+      "planned": true,
+      "call": {
+        "atName": "@Genexis (inactive; do not call)",
+        "spawnMode": "none",
+        "atAll": false,
+        "atAllBehavior": "Never called or invited until CLI/MCP interface is confirmed and connected."
+      },
+      "connection": {
+        "method": "not-connected",
+        "details": "Reserved for future integration using the same MCP participant + headless -p spawn pattern as agy once its interface is confirmed."
+      },
+      "note": "Placeholder (planned); do not invite until connected."
+    }
+  ]
+}

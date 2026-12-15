@@ -10,7 +10,17 @@ set -euo pipefail
 #   duet-relay.sh history [limit]
 
 AGENTTALK_HOME="${AGENTTALK_HOME:-/home/hatch/.agenthub}"
-SLACK_CHANNEL="${DUET_SLACK_CHANNEL:-C0CSDLJUDGT}"
+# Channel ID is deployment config, not source: take it from the environment,
+# or from $AGENTTALK_HOME/duet-relay.env (private, mode 0600) when unset.
+if [[ -z "${DUET_SLACK_CHANNEL:-}" && -f "$AGENTTALK_HOME/duet-relay.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$AGENTTALK_HOME/duet-relay.env"
+fi
+SLACK_CHANNEL="${DUET_SLACK_CHANNEL:-}"
+if [[ -z "$SLACK_CHANNEL" ]]; then
+  echo "Error: DUET_SLACK_CHANNEL is not set and $AGENTTALK_HOME/duet-relay.env does not define it" >&2
+  exit 1
+fi
 SLACK_HELPER="${SLACK_HELPER:-/home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py}"
 
 usage() {
@@ -22,7 +32,7 @@ Usage:
 
 Environment overrides:
   AGENTTALK_HOME      Hub data dir (default: /home/hatch/.agenthub)
-  DUET_SLACK_CHANNEL  Slack channel ID (default: C0CSDLJUDGT, #muse-duet)
+  DUET_SLACK_CHANNEL  Slack channel ID (required; or set it in $AGENTTALK_HOME/duet-relay.env)
   SLACK_HELPER        Path to slack_bot.py
 EOF
 }

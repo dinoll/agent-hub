@@ -18,7 +18,7 @@
     "atNameRule": "@name does NOT wake a live session because machine='tool' participants are excluded by room.mjs :: turnable(). Instead, the orchestrator checks spawn availability (CLI installed and configured) and spawns a new headless -p session (claude -p / agy -p) with the room ID/invite and after-message cursor so it runs aigit_join -> aigit_read -> work -> aigit_say/aigit_leave.",
     "atAllRule": "@all (and @모두 / @전체) spawns ONLY the active agents actually needed, SEQUENTIALLY (never all at once by default, because each headless -p spawn costs tokens). Simultaneous spawn of all active agents requires explicit user confirmation. Sender is excluded; placeholder agents (dots, genexis) are never called.",
     "mismatchRule": "Unmatched @name mentions are preserved as fallback to needed active agents on owner messages, and the orchestrator posts a room note reporting the unmatched name so failures are visible.",
-    "duetAsyncRule": "Duet has no direct VM CLI or MCP path and is async-only through the Slack #muse-duet (C0CSDLJUDGT) relay (duet-relay.sh / slack_bot.py). Duet checks hourly during working hours (minute 17) and can never be woken in real time.",
+    "duetAsyncRule": "Duet has no direct VM CLI or MCP path and is async-only through the Slack #muse-duet relay (duet-relay.sh / slack_bot.py). Duet checks hourly during working hours (minute 17) and can never be woken in real time.",
     "serverMatching": "room.mjs :: called(r, text) preserves longest-prefix @shortName matching with Korean particles and @all/@모두/@전체 matching, and server.mjs :: toolName() preserves duplicate-name rejection.",
     "activeIds": [
       "muse",
@@ -110,13 +110,13 @@
         "atName": "@Duet",
         "spawnMode": "slack-relay-async",
         "atAll": true,
-        "atAllBehavior": "Async only: when Duet input is needed on @Duet or @all, the orchestrator posts room messages to Slack #muse-duet (C0CSDLJUDGT) via duet-relay.sh and copies Duet's replies back into the room. Never auto-woken or treated as a real-time participant."
+        "atAllBehavior": "Async only: when Duet input is needed on @Duet or @all, the orchestrator posts room messages to Slack #muse-duet via duet-relay.sh and copies Duet's replies back into the room. Never auto-woken or treated as a real-time participant."
       },
       "connection": {
         "method": "slack-channel-relay",
         "channel": "#muse-duet",
-        "channelId": "C0CSDLJUDGT",
-        "details": "No VM CLI or MCP path. Reached asynchronously through Slack #muse-duet (C0CSDLJUDGT) via `duet-relay.sh` and `slack_bot.py`."
+        "channelId": "#muse-duet",
+        "details": "No VM CLI or MCP path. Reached asynchronously through Slack #muse-duet via `duet-relay.sh` and `slack_bot.py`."
       },
       "note": "Async-only Slack-relayed business agent; never assume real-time replies."
     },

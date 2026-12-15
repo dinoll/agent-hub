@@ -1,0 +1,6 @@
+{
+  "name": "aigit",
+  "version": "0.1.0",
+  "mcpServers": { "aigit": { "command": "node", "args": ["${HOME}/.agenttalk/app/mcp.mjs"], "env": { "AIGIT_CLIENT": "gemini" } } },
+  "contextFileName": "GEMINI.md"
+}

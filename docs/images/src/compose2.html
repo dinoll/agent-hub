@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0}html,body{overflow:hidden}
+body{background:#08090a;font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",sans-serif;color:#f5f5f5}
+.c{width:1600px;padding:80px 96px 88px;position:relative;overflow:hidden;background:radial-gradient(1000px 500px at 50% 0%,#21dbb922,transparent 70%),#08090a}
+h2{text-align:center;font-size:52px;font-weight:700;letter-spacing:-.02em;text-wrap:balance}
+h2 em{font-style:normal;color:#21dbb9}
+p{text-align:center;font-size:20px;color:#a3a3a3;margin-top:14px;text-wrap:balance;word-break:keep-all}
+.g{display:flex;justify-content:center;align-items:flex-start;gap:40px;margin-top:52px}
+.card{width:540px}
+.card .k{display:flex;align-items:center;gap:10px;font-size:17px;color:#d4d4d4;margin:0 0 14px 4px}
+.card .k b{display:grid;place-items:center;width:26px;height:26px;border-radius:50%;background:#21dbb91f;color:#21dbb9;font-size:14px}
+.shot{width:540px;border-radius:16px;border:1px solid #ffffff1f;background-repeat:no-repeat;box-shadow:0 24px 70px #000b,0 0 60px #21dbb912}
+</style></head><body><div class="c" id="c">
+<h2 id="h"></h2><p id="s"></p>
+<div class="g"><div class="card"><div class="k"><b>1</b><span id="k1"></span></div><div class="shot" id="a"></div></div>
+<div class="card"><div class="k"><b>2</b><span id="k2"></span></div><div class="shot" id="b"></div></div></div>
+</div><script>
+const L=new URLSearchParams(location.search).get('lang')||'en'
+const T={en:{h:'Pick. <em>Connect.</em> Talk.',s:'Choose agents from every machine you own, and plug in Pickle, Muse, Aside or another coding tool from Settings — no config files.',k1:'Pick agents from any machine',k2:'Connect in one click'},
+ko:{h:'고르고, <em>연결하고,</em> 대화하세요.',s:'내 PC 여러 대의 에이전트를 골라 방을 열고, 피클·뮤즈·Aside와 다른 코딩 도구는 설정에서 눌러 연결합니다. 설정 파일은 손대지 않아도 됩니다.',k1:'여러 PC의 에이전트를 골라서',k2:'설정에서 눌러서 연결'}}[L]
+h.innerHTML=T.h;s.textContent=T.s;k1.textContent=T.k1;k2.textContent=T.k2
+// 대화 상자만 잘라 찍은 그림(<lang>-pickc.png, <lang>-setc.png, 460px 폭 @2x)을 카드 폭에 맞춰 넣는다
+for(const [el,f] of [[a,L+'-pickc.png'],[b,L+'-setc.png']]){const im=new Image();im.src=f;im.style.cssText='display:block;width:100%;border-radius:16px';el.style.height='auto';el.style.overflow='hidden';el.append(im)}
+</script></body></html>

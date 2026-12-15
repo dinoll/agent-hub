@@ -1,12 +1,12 @@
 # Duet Bridge (Slack Channel Relay)
 
-Claude Duet (`duet`) cannot join the `agent-hub` HTTP/MCP server directly. Instead, Duet participates asynchronously through Slack channel **`#muse-duet`** (channel ID: **`C0CSDLJUDGT`**), reached via the existing Muse Slack bot connector (`custom.slack-bot`).
+Claude Duet (`duet`) cannot join the `agent-hub` HTTP/MCP server directly. Instead, Duet participates asynchronously through Slack channel **`#muse-duet`**, reached via the existing Muse Slack bot connector (`custom.slack-bot`).
 
 There is **no daemon** and **no automatic server wake-up** for Duet. All relay traffic is initiated explicitly by the orchestrator (`muse`, 뚜뚜).
 
 ## Components
 
-- **Slack channel**: `#muse-duet` (`C0CSDLJUDGT`)
+- **Slack channel**: `#muse-duet`
 - **Existing Slack helper**: `/home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py` (see its `CONNECTOR.md` in the same connector directory)
   - Uses the `custom.slack-bot` dynamic-credentials surrogate exchange; **no credentials or tokens** are stored in this fork, passed in arguments, or logged.
   - Supported commands used here:
@@ -27,7 +27,7 @@ When `@duet` or `@all` applies to a room and new messages have arrived after mes
    ```bash
    /home/hatch/workspace/tools/agent-hub/duet-relay.sh post <room-id> <after-msg-num> --dry-run
    ```
-2. Post the rendered messages to `#muse-duet` (`C0CSDLJUDGT`):
+2. Post the rendered messages to `#muse-duet`:
    ```bash
    /home/hatch/workspace/tools/agent-hub/duet-relay.sh post <room-id> <after-msg-num>
    ```

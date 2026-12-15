@@ -11,8 +11,8 @@ There is **no daemon** and **no automatic server wake-up** for Duet. All relay t
   - Uses the `custom.slack-bot` dynamic-credentials surrogate exchange; **no credentials or tokens** are stored in this fork, passed in arguments, or logged.
   - Supported commands used here:
     - `python3 /home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py auth-test`
-    - `python3 /home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py post-message --channel C0CSDLJUDGT --text "..."`
-    - `python3 /home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py history --channel C0CSDLJUDGT --limit 10`
+    - `python3 /home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py post-message --channel "$DUET_SLACK_CHANNEL" --text "..."`
+    - `python3 /home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py history --channel "$DUET_SLACK_CHANNEL" --limit 10`
 - **Relay script**: `/home/hatch/workspace/tools/agent-hub/duet-relay.sh`
   - Reads room JSON from `${AGENTTALK_HOME:-/home/hatch/.agenthub}/rooms/<room-id>.json` (strictly message fields `n`, `from`, `kind`, `at`, `text` — never participant tokens).
   - Supports **post** (render and send messages newer than a given message number) and **history** (fetch recent Slack messages). No background loop or daemon.
@@ -60,5 +60,5 @@ When `@duet` or `@all` applies to a room and new messages have arrived after mes
 
 - **No credentials in files**: Never embed Slack tokens or hub tokens in scripts, docs, or relay payloads.
 - **No auto-wake / no daemon**: `duet-relay.sh` only performs one-shot `post` and `history` calls.
-- **Channel scope**: Defaults to `C0CSDLJUDGT` (`#muse-duet`); override only if intentional via `DUET_SLACK_CHANNEL`.
+- **Channel scope**: Read from `DUET_SLACK_CHANNEL`, or from `$AGENTTALK_HOME/duet-relay.env` (private, mode 0600) when the variable is unset. The channel ID is deployment config and is not stored in this repo.
 - **Hub isolation**: Defaults to `AGENTTALK_HOME=/home/hatch/.agenthub`; never reads `/home/hatch/.agenttalk` unless `AGENTTALK_HOME` is explicitly set to it.

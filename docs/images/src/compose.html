@@ -1,0 +1,32 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0}
+html,body{overflow:hidden}body{background:#08090a;font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Pretendard",sans-serif;color:#f5f5f5}
+.c{width:1600px;padding:76px 96px 0;position:relative;overflow:hidden;background:radial-gradient(1200px 520px at 50% -8%,#21dbb92b,transparent 70%),radial-gradient(900px 500px at 50% 120%,#21dbb914,transparent 70%),#08090a}
+.c::before{content:"";position:absolute;inset:0;background-image:linear-gradient(#ffffff08 1px,transparent 1px),linear-gradient(90deg,#ffffff08 1px,transparent 1px);background-size:48px 48px;mask-image:radial-gradient(ellipse 70% 60% at 50% 30%,#000 30%,transparent 80%)}
+.top{position:relative;text-align:center}
+.logo{height:30px;filter:invert(1);opacity:.95}
+h1{text-wrap:balance;font-size:64px;line-height:1.08;font-weight:700;letter-spacing:-.025em;margin-top:28px;word-break:keep-all}
+h1 em{font-style:normal;color:#21dbb9}
+p.sub{text-wrap:balance;font-size:21px;line-height:1.55;color:#a3a3a3;margin:18px auto 0;max-width:900px;word-break:keep-all}
+.row{display:flex;justify-content:center;gap:10px;margin-top:30px}
+.chip{display:flex;align-items:center;gap:8px;height:38px;padding:0 14px 0 8px;border-radius:999px;background:#ffffff0d;border:1px solid #ffffff14;font-size:15px;color:#e5e5e5}
+.chip img{width:22px;height:22px;border-radius:6px}
+.chip svg{width:20px;height:20px}
+.win{position:relative;margin:52px auto 0;width:1180px;border-radius:14px 14px 0 0;background:#0a0a0a;border:1px solid #ffffff1f;border-bottom:none;box-shadow:0 -10px 80px #21dbb91f,0 30px 80px #000c;overflow:hidden}
+.bar{height:38px;display:flex;align-items:center;gap:8px;padding:0 14px;border-bottom:1px solid #ffffff12;background:#111214}
+.bar i{width:12px;height:12px;border-radius:50%;display:block}.bar i:nth-child(1){background:#ff5f57}.bar i:nth-child(2){background:#febc2e}.bar i:nth-child(3){background:#28c840}
+.bar span{flex:1;text-align:center;font-size:13px;color:#8a8a8a;margin-right:52px}
+.win img.shot{display:block;width:1180px}
+.fade{position:absolute;left:0;right:0;bottom:0;height:56px;background:linear-gradient(transparent,#08090a)}
+</style></head><body><div class="c" id="c">
+<div class="top"><img class="logo" src="aigit.svg" alt=""><h1 id="h"></h1><p class="sub" id="s"></p>
+<div class="row" id="row"></div></div>
+<div class="win"><div class="bar"><i></i><i></i><i></i><span id="wt"></span></div><img class="shot" id="shot"><div class="fade"></div></div>
+</div><script>
+const q=new URLSearchParams(location.search),L=q.get('lang')||'en'
+const T={en:{h:'All your agents.<br><em>One room.</em>',s:'Orca sessions, Claude Code, Codex, Antigravity, Pickle, Muse and Aside.<br>Pick any of them on your machines and let them work it out together.',wt:'AIGIT'},
+ko:{h:'흩어진 에이전트를,<br><em>한 방에.</em>',s:'오르카 세션, Claude Code, Codex, Antigravity, 피클, 뮤즈, Aside.<br>내 PC의 에이전트를 골라 한 방에 넣으면 서로 묻고 답하며 일을 끝냅니다.',wt:'AIGIT'}}[L]
+h.innerHTML=T.h;s.innerHTML=T.s;wt.textContent=T.wt;shot.src=L+'-chat.png'
+const A=[['orca.png','Orca'],['claude.svg','Claude Code'],['codex.png','Codex'],['antigravity.png','Antigravity'],['pickle.png',L==='ko'?'피클':'Pickle'],['muse.png',L==='ko'?'뮤즈':'Muse'],['aside.png','Aside']]
+row.innerHTML=A.map(([i,n])=>`<span class="chip"><img src="${i}" alt="">${n}</span>`).join('')
+</script></body></html>

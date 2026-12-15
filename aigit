@@ -1,0 +1,4 @@
+#!/bin/sh
+# 에이지트 명령. 본체는 aigit.mjs(Node). 옛 이름 agenttalk도 같은 일을 한다.
+d=$(cd "$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")" 2>/dev/null && pwd); [ -f "$d/aigit.mjs" ] || d=$(dirname "$0")
+exec node "$d/aigit.mjs" "$@"

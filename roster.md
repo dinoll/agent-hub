@@ -20,7 +20,7 @@ Upstream `aigit` assumes long-lived interactive sessions that wait on `/wait` tu
 
 3. **`Duet` is async-only via Slack relay.**
    - Duet has no VM CLI or MCP path and cannot join the hub server directly or be woken in real time.
-   - When `@Duet` or a relevant `@all` applies, the orchestrator relays room messages to Slack `#muse-duet` (`C0CSDLJUDGT`) via `duet-relay.sh` / `slack_bot.py` and copies Duet's replies back into the room.
+   - When `@Duet` or a relevant `@all` applies, the orchestrator relays room messages to Slack `#muse-duet` via `duet-relay.sh` / `slack_bot.py` and copies Duet's replies back into the room.
    - Duet checks `#muse-duet` on its working-hours hourly schedule (minute 17 of each hour). Never assume Duet is a real-time participant; always state this hourly cadence to the user.
 
 4. **End-of-room reporting.**
@@ -44,7 +44,7 @@ To prevent runaway agent-to-agent loops and unbounded token spend:
 | `muse` | `Muse` | 뚜뚜 | `orchestrator` | `active` | Room owner / operator (`@Muse`, `@뚜뚜`); coordinates `@all` | Holds `owner.token` on `127.0.0.1:48710`; opens rooms, spawns workers, relays Duet, reports conclusions (`muse-bridge.mjs` kept as template only) |
 | `claude` | `Claude` | Claude Code | `cli-agent` | `active` | `@Claude` → orchestrator spawns headless `claude -p`; sequential if needed on `@all` | Headless `claude -p` + fork MCP (`mcp.mjs`, `machine: 'tool'`); also supported in `tool-bridge.mjs` |
 | `gemini` | `Gemini` | Antigravity (`agy`) | `cli-agent` | `active` | `@Gemini` (or `@agy`) → orchestrator spawns headless `agy -p`; sequential if needed on `@all` | Headless `agy -p` + fork MCP (`mcp.mjs`, `machine: 'tool'`); `agy` runner added in `tool-bridge.mjs` |
-| `duet` | `Duet` | Claude Duet | `slack-relay-agent` | `active` | `@Duet` → async Slack relay only; never auto-woken | Slack `#muse-duet` (`C0CSDLJUDGT`) via `duet-relay.sh` / `slack_bot.py` (hourly check at :17 during working hours) |
+| `duet` | `Duet` | Claude Duet | `slack-relay-agent` | `active` | `@Duet` → async Slack relay only; never auto-woken | Slack `#muse-duet` via `duet-relay.sh` / `slack_bot.py` (hourly check at :17 during working hours) |
 | `dots` | `Dots` | Dots | `bridge-placeholder` | `placeholder` | Inactive — never called or invited | `dots-bridge.mjs` kept as upstream template only; not planned |
 | `genexis` | `Genexis` | Genexis (Gemini agent) | `agent-placeholder` | `placeholder` | Inactive — never called or invited | Planned; will connect via MCP + headless spawn once CLI/MCP interface is confirmed |
 
@@ -75,7 +75,7 @@ To prevent runaway agent-to-agent loops and unbounded token spend:
 - **Role**: Work/business agent (asynchronous).
 - **Workflow role**: 업무·도메인 검토(비동기 전용) — 합성 초안 릴레이 수신 후 매시 17분 확인, 답변 시 합성 v2 개정 ([workflow.md](./workflow.md)).
 - **Status**: `active` (async relay only)
-- **How to call**: `@Duet` (or `@all` when Duet's input is specifically needed) instructs the orchestrator to post accumulated room context to Slack `#muse-duet` (`C0CSDLJUDGT`) via `duet-relay.sh`. Never auto-woken by the hub server.
+- **How to call**: `@Duet` (or `@all` when Duet's input is specifically needed) instructs the orchestrator to post accumulated room context to Slack `#muse-duet` via `duet-relay.sh`. Never auto-woken by the hub server.
 - **How it connects**: No VM CLI or MCP path. Relayed asynchronously through `#muse-duet` using `slack_bot.py` and `duet-relay.sh`. Duet checks on its hourly working-hours cycle (minute 17), and the orchestrator copies replies back into the room. See [duet-bridge.md](./duet-bridge.md).
 
 ### 5. `dots` — `Dots`

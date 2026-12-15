@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
+export AGENTTALK_HOME="/home/hatch/.agenthub"
+export AGENTTALK_PORT="48710"
+export AGENTTALK_NO_AUTOUPDATE="1"
+
+exec node "$SCRIPT_DIR/aigit.mjs" "$@"

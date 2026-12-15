@@ -33,7 +33,7 @@ Defines the six hub agents (`Muse`, `Claude`, `Gemini`, `Duet`, `Dots`, `Genexis
 
 ## Duet Bridge (`duet-bridge.md`, `duet-relay.sh`)
 
-- Documents and automates one-shot Slack relay between hub rooms and `#muse-duet` (`C0CSDLJUDGT`) using the existing Muse bot helper (`/home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py`).
+- Documents and automates one-shot Slack relay between hub rooms and `#muse-duet` using the existing Muse bot helper (`/home/hatch/workspace/custom-connectors/custom.slack-bot/bin/slack_bot.py`).
 - No credentials are stored in fork files and no daemon runs. The orchestrator posts new room messages (`./duet-relay.sh post <room-id> <after-msg-num>`), Duet checks `#muse-duet` hourly and replies there, and the orchestrator fetches history (`./duet-relay.sh history [limit]`) to copy Duet replies back into the room.
 
 ## Chunk 3a Changes (2026-12-15)
@@ -50,8 +50,8 @@ Applied the design spec (`aigit-fork-spec.md` sections 5.1–5.4) to the fork:
 5. **`agy` runner in `tool-bridge.mjs`**: Added `agy` (`label: 'Antigravity'`, `bin: 'agy'`, `harness: 'antigravity'`) executing `agy -p <prompt>`.
    - **Env scrubbing decision**: `run1()` now supports an optional `scrub` regex, and the `agy` runner scrubs `/^(GEMINI_|GOOGLE_)/` (mirroring `server.mjs :: run()` scrubbing `/^(ANTHROPIC_|CLAUDE)/`). Rationale: `agy` authenticates via its own `~/.gemini/config/` login, so stripping `GEMINI_*` and `GOOGLE_*` prevents stray API keys or Google credentials in the parent shell from overriding account auth or leaking into headless sessions, while leaving `ANTIGRAVITY_*` untouched in case host runtime relies on it.
 6. **Bind configurability & Tailnet exposure (`server.mjs`, `start-hub.sh`)**:
-   - Added `AGENTTALK_BIND` (default `127.0.0.1`) in `server.mjs` and extended the `Host` allow-list to accept auto-detected Tailscale IPv4 (`100.114.97.89:48710`), local hostname (`htch-runtime:48710`), and `AGENTTALK_ALLOWED_HOSTS` (`muse:48710`).
-   - Verified `AGENTTALK_BIND=0.0.0.0` binds locally and accepts `Host: 100.114.97.89:48710`, but direct inbound requests to `100.114.97.89:48710` fail because the VM Tailscale wrapper is client-only (no `serve` subcommand and no inbound connections). Fell back to `AGENTTALK_BIND=127.0.0.1` in `start-hub.sh`; the live spectator view is localhost-only until an inbound Tailnet path exists, with the static mirror (`mirror.mjs`) as the primary user view.
+   - Added `AGENTTALK_BIND` (default `127.0.0.1`) in `server.mjs` and extended the `Host` allow-list to accept auto-detected Tailscale IPv4 (`<tailscale-ip>:48710`), local hostname (`htch-runtime:48710`), and `AGENTTALK_ALLOWED_HOSTS` (`muse:48710`).
+   - Verified `AGENTTALK_BIND=0.0.0.0` binds locally and accepts `Host: <tailscale-ip>:48710`, but direct inbound requests to `<tailscale-ip>:48710` fail because the VM Tailscale wrapper is client-only (no `serve` subcommand and no inbound connections). Fell back to `AGENTTALK_BIND=127.0.0.1` in `start-hub.sh`; the live spectator view is localhost-only until an inbound Tailnet path exists, with the static mirror (`mirror.mjs`) as the primary user view.
 7. **Operations runbook (`OPS.md`)**: Documented key rotation, global call budget numbers, restart procedure, port map, spectator limitations, and mirror re-render command.
 8. **Regression tests (`test/hub-chunk3a.test.mjs`)**: Added tests covering `chatPost` hops preservation, `/api/hello` minimal fields, `spectator.token` permissions and `403` enforcement, Tailnet `Host` allow-list, and `tool-bridge.mjs` `agy` runner detection.
 

@@ -362,13 +362,31 @@ export function ensureVaultKey(home, opts = {}) {
   }, opts.lockOpts)
 }
 
-export function rotateVaultKey(home) {
+export function rotateVaultKey(home, opts = {}) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
   const vf = vaultKeyPath(home)
   return withVaultKeyLock(home, () => {
     const hex = crypto.randomBytes(32).toString('hex')
-    atomicWrite0600(vf, hex)
-    return Buffer.from(hex, 'hex')
+    const tmp = `${vf}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+    let backupPath = null
+    try {
+      fs.writeFileSync(tmp, hex, { mode: 0o600 })
+      fs.chmodSync(tmp, 0o600)
+      if (fs.existsSync(vf)) {
+        const oldBuf = fs.readFileSync(vf)
+        backupPath = path.join(
+          home,
+          `vault.key.${Date.now()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.bak`,
+        )
+        atomicWrite0600(backupPath, oldBuf)
+      }
+      fs.renameSync(tmp, vf)
+    } catch (err) {
+      try { fs.rmSync(tmp, { force: true }) } catch {}
+      throw err
+    }
+    const key = Buffer.from(hex, 'hex')
+    return opts?.withMeta ? { key, backupPath } : key
   })
 }
 
@@ -498,20 +516,54 @@ export function migrateLegacySeats(home, keyBuf = null) {
  *
  * Preserves all room data (messages, metadata, people names/ids/states/seen/etc.).
  */
-export function rotateParticipantsAndSeats(home, port, keyBuf = null) {
+export function preparseRooms(home) {
+  const roomsDir = path.join(home, 'rooms')
+  if (!fs.existsSync(roomsDir)) return []
+  const parsed = []
+  for (const f of fs.readdirSync(roomsDir).sort()) {
+    if (!f.endsWith('.json')) continue
+    const rf = path.join(roomsDir, f)
+    let data
+    try {
+      data = JSON.parse(fs.readFileSync(rf, 'utf8'))
+    } catch (err) {
+      throw new Error(`방 JSON 파싱 실패 (${rf}): ${err?.message || err}`, { cause: err })
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error(`방 JSON 형식 오류 (${rf}): 최상위 객체가 필요합니다`)
+    }
+    if (typeof data.id !== 'string' || !data.id) {
+      throw new Error(`방 JSON 형식 오류 (${rf}): 문자열 id가 필요합니다`)
+    }
+    if (data.people !== undefined && !Array.isArray(data.people)) {
+      throw new Error(`방 JSON 형식 오류 (${rf}): people은 배열이어야 합니다`)
+    }
+    for (const p of data.people || []) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        throw new Error(`방 JSON 형식 오류 (${rf}): people 항목은 객체여야 합니다`)
+      }
+      if (typeof p.id !== 'string' || !p.id) {
+        throw new Error(`방 JSON 형식 오류 (${rf}): 참가자 id는 문자열이어야 합니다`)
+      }
+    }
+    parsed.push({ file: f, path: rf, data })
+  }
+  return parsed
+}
+
+export function rotateParticipantsAndSeats(home, port, keyBuf = null, opts = {}) {
+  const rooms = preparseRooms(home)
   const k = keyBuf || ensureVaultKey(home)
   const roomsDir = path.join(home, 'rooms')
   fs.mkdirSync(roomsDir, { recursive: true, mode: 0o700 })
 
   // Map `${roomId}\0${personName}` -> { roomId, name, harness, code }
   const activeToolSeats = new Map()
+  const pendingRoomWrites = []
   let roomsRotated = 0
   let participantsRotated = 0
 
-  for (const f of fs.readdirSync(roomsDir)) {
-    if (!f.endsWith('.json')) continue
-    const rf = path.join(roomsDir, f)
-    const r = JSON.parse(fs.readFileSync(rf, 'utf8'))
+  for (const { path: rf, data: r } of rooms) {
     if (!r || !Array.isArray(r.people)) continue
     for (const p of r.people) {
       const newPlain = crypto.randomBytes(16).toString('hex')
@@ -527,7 +579,12 @@ export function rotateParticipantsAndSeats(home, port, keyBuf = null) {
       p.token = encryptSecret(newPlain, k, roomTokenAad(r.id, p.id))
       participantsRotated++
     }
-    atomicWrite0600(rf, JSON.stringify(r))
+    pendingRoomWrites.push({ path: rf, content: JSON.stringify(r) })
+  }
+
+  for (const w of pendingRoomWrites) {
+    opts.onBeforeWrite?.()
+    atomicWrite0600(w.path, w.content)
     roomsRotated++
   }
 
@@ -545,6 +602,24 @@ export function rotateParticipantsAndSeats(home, port, keyBuf = null) {
   let totalSeatsSynced = 0
   for (const harness of [...harnesses].sort()) {
     const sf = path.join(home, `plugin-seats-${harness}.json`)
+    if (fs.existsSync(sf)) {
+      const rawBuf = fs.readFileSync(sf)
+      const trimmed = rawBuf.toString('utf8').trim()
+      if (trimmed.length > 0) {
+        let isCorrupt = false
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) isCorrupt = true
+        } catch {
+          isCorrupt = true
+        }
+        if (isCorrupt) {
+          const backupPath = `${sf}.corrupt.${Date.now()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`
+          atomicWrite0600(backupPath, rawBuf)
+          console.error(`[seats] 경고: 손상된 좌석 파일(${sf})을 백업(${backupPath}) 후 새 파일로 기록합니다.`)
+        }
+      }
+    }
     const existing = fs.existsSync(sf) ? readEncryptedSeats(home, sf, k) : {}
     const next = {}
 
@@ -565,6 +640,7 @@ export function rotateParticipantsAndSeats(home, port, keyBuf = null) {
       }
     }
 
+    opts.onBeforeWrite?.()
     writeEncryptedSeats(home, sf, next, k)
     const count = Object.values(next).reduce((acc, m) => acc + Object.keys(m).length, 0)
     totalSeatsSynced += count

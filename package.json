@@ -1,0 +1,17 @@
+{
+  "name": "agent-hub",
+  "version": "0.6.6",
+  "private": true,
+  "description": "에이지트(AIGIT): 이 PC와 SSH로 닿는 PC의 에이전트(오르카·Claude·Codex 등)와 피클·뮤즈·어사이드를 한 대화방에 모은다",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "aigit": "aigit.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT"
+}

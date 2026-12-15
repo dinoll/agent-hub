@@ -1,0 +1,7 @@
+{
+  "name": "aigit",
+  "owner": { "name": "Lean" },
+  "plugins": [
+    { "name": "aigit", "source": "./", "description": "에이지트(AIGIT): 여러 PC의 에이전트와 피클·뮤즈·어사이드가 모이는 대화방을 Claude Code·Claude 앱 안에서 열고, 말하고, 읽는다." }
+  ]
+}

@@ -13,11 +13,14 @@ import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   KEY_KINDS,
+  atomicWrite0600,
   defaultTtlDays,
   ensureVaultKey,
   fingerprint,
+  preparseRooms,
   rotateParticipantsAndSeats,
   rotateVaultKey,
+  vaultKeyPath,
   writeRotatedKey,
 } from './keys.mjs'
 import { acquireLock, rotateLockPath, seatsLockPath } from './seat-lock.mjs'
@@ -176,30 +179,59 @@ async function rotateHubLocked({
     }
     // 좌석 파일(plugin-seats-*.json)은 mcp.mjs keep()도 쓴다 → 키·vault·방·좌석 갱신 구간 전체를 좌석 락으로 직렬화한다.
     rotated = (() => {
-      const vaultKey = rekeyVault ? rotateVaultKey(home) : ensureVaultKey(home)
+      if (!skipParticipants) {
+        preparseRooms(home)
+      }
+      let vaultKey
+      let vaultBackupPath = null
+      if (rekeyVault) {
+        const res = rotateVaultKey(home, { withMeta: true })
+        vaultKey = res.key
+        vaultBackupPath = res.backupPath
+      } else {
+        vaultKey = ensureVaultKey(home)
+      }
       const rotatedKeys = []
       const verifyPairs = [] // Held in-memory only for immediate post-rotation check; never returned or logged.
-
-      for (const kind of kinds) {
-        const res = writeRotatedKey(home, kind, { ttlDays })
-        rotatedKeys.push({
-          kind: res.kind,
-          length: res.length,
-          oldFingerprint: res.oldFingerprint ? `sha256:${res.oldFingerprint}` : null,
-          newFingerprint: `sha256:${res.newFingerprint}`,
-          issuedAt: res.meta.issuedAtIso,
-          expiresAt: res.meta.expiresAtIso,
-          ttlDays: res.meta.ttlDays,
-        })
-        verifyPairs.push({ kind: res.kind, newToken: res.token, oldToken: res.oldToken })
-      }
-
       let participants = null
-      if (!skipParticipants) {
-        participants = rotateParticipantsAndSeats(home, port, vaultKey)
+      let wroteAnyRoomOrSeat = false
+
+      try {
+        for (const kind of kinds) {
+          const res = writeRotatedKey(home, kind, { ttlDays })
+          rotatedKeys.push({
+            kind: res.kind,
+            length: res.length,
+            oldFingerprint: res.oldFingerprint ? `sha256:${res.oldFingerprint}` : null,
+            newFingerprint: `sha256:${res.newFingerprint}`,
+            issuedAt: res.meta.issuedAtIso,
+            expiresAt: res.meta.expiresAtIso,
+            ttlDays: res.meta.ttlDays,
+          })
+          verifyPairs.push({ kind: res.kind, newToken: res.token, oldToken: res.oldToken })
+        }
+
+        if (!skipParticipants) {
+          participants = rotateParticipantsAndSeats(home, port, vaultKey, {
+            onBeforeWrite: () => { wroteAnyRoomOrSeat = true },
+          })
+        }
+      } catch (err) {
+        if (vaultBackupPath) {
+          if (!wroteAnyRoomOrSeat) {
+            try {
+              atomicWrite0600(vaultKeyPath(home), fs.readFileSync(vaultBackupPath))
+            } catch {}
+          }
+          throw new Error(
+            `키/방/좌석 회전 실패 (기존 vault.key 백업: ${vaultBackupPath}): ${err?.message || err}`,
+            { cause: err },
+          )
+        }
+        throw err
       }
 
-      return { vaultKey, rotatedKeys, verifyPairs, participants }
+      return { vaultKey, vaultBackupPath, rotatedKeys, verifyPairs, participants }
     })()
   } catch (e) {
     // 서버를 이미 내렸는데 회전이 실패했다면 다운 상태로 남기지 않는다: 락을 풀고 서버를 다시 올린다(best effort).

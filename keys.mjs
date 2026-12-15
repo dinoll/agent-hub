@@ -1,0 +1,621 @@
+// Key lifecycle (expiry metadata + rotation) and local at-rest encryption (AES-256-GCM) for agent-hub.
+//
+// Threat Model (honest scope):
+//   - Local encryption (vault.key + AES-256-GCM) protects participant tokens stored in
+//     rooms/*.json (people[].token) and plugin-seats-*.json (seat codes) against casual
+//     plaintext exposure: reading/grepping transcripts, accidental backup/file sharing
+//     without vault.key, or editor/log leaks.
+//   - Because vault.key resides in the same AGENTTALK_HOME directory (~/.agenthub/vault.key,
+//     mode 0600) alongside the encrypted files and server keys (owner.token, spectator.token,
+//     plugin.token), it does NOT defend against a compromised root user or an attacker with
+//     full local read access to ~/.agenthub.
+//   - Key expiry (*.token.meta.json, default 90 days) and rapid rotation (`hub rotate`) limit
+//     exposure windows by immediately invalidating old server keys and reissuing/re-encrypting
+//     all participant tokens and MCP seat files.
+//
+// Security invariant:
+//   - Never log, print, or include raw token values or vault.key bytes in errors, metadata,
+//     or stdout/stderr. Only expose lengths and truncated SHA-256 fingerprints (`sha256:<16hex>`).
+
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+export const KEY_KINDS = ['owner', 'spectator', 'plugin']
+export const TOKEN_HEX_RE = /^[0-9a-f]{48}$/
+export const VAULT_HEX_RE = /^[0-9a-f]{64}$/
+export const ENC_PREFIX = 'enc:v1:'
+export const DEFAULT_TTL_DAYS = 90
+const MS_PER_DAY = 24 * 60 * 60 * 1000
+
+export function defaultTtlDays() {
+  const raw = process.env.AGENTTALK_KEY_TTL_DAYS
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  return DEFAULT_TTL_DAYS
+}
+
+export function fingerprint(secret) {
+  return crypto.createHash('sha256').update(String(secret || ''), 'utf8').digest('hex').slice(0, 16)
+}
+
+export function tokenPath(home, kind) {
+  return path.join(home, `${kind}.token`)
+}
+
+export function metaPath(home, kind) {
+  return path.join(home, `${kind}.token.meta.json`)
+}
+
+export function vaultKeyPath(home) {
+  return path.join(home, 'vault.key')
+}
+
+export function vaultKeyLockPath(home) {
+  return path.join(home, 'vault.key.lock')
+}
+
+export function atomicWrite0600(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+  fs.writeFileSync(tmp, content, { mode: 0o600 })
+  fs.chmodSync(tmp, 0o600)
+  fs.renameSync(tmp, filePath)
+}
+
+export function makeMeta(kind, token, { now = Date.now(), ttlDays = defaultTtlDays() } = {}) {
+  const ttl = Number.isFinite(Number(ttlDays)) && Number(ttlDays) > 0 ? Number(ttlDays) : DEFAULT_TTL_DAYS
+  const issuedAt = Math.floor(now)
+  const expiresAt = Math.floor(issuedAt + ttl * MS_PER_DAY)
+  return {
+    version: 1,
+    kind,
+    issuedAt,
+    expiresAt,
+    issuedAtIso: new Date(issuedAt).toISOString(),
+    expiresAtIso: new Date(expiresAt).toISOString(),
+    ttlDays: ttl,
+    fingerprint: fingerprint(token),
+  }
+}
+
+function readMetaFile(filePath) {
+  const st = fs.statSync(filePath)
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  return { meta: raw, mtimeMs: st.mtimeMs }
+}
+
+/**
+ * Ensure a server key (`owner` | `spectator` | `plugin`) and its sibling `.meta.json` exist.
+ * - If the token file is missing or not valid 48-char lowercase hex, generates a fresh token + meta.
+ * - If the token file is valid and `.meta.json` is missing (legacy upgrade), backfills `.meta.json`
+ *   using the token file's mtime (clamped <= now) + default TTL.
+ * - If `.meta.json` exists, loads it verbatim (even if expired or corrupt) so expired keys are
+ *   never silently extended.
+ */
+export function ensureKey(home, kind, { ttlDays = defaultTtlDays(), now = Date.now() } = {}) {
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 })
+  const tf = tokenPath(home, kind)
+  const mf = metaPath(home, kind)
+  let existing = ''
+  try {
+    existing = fs.readFileSync(tf, 'utf8').trim()
+  } catch {}
+
+  if (!TOKEN_HEX_RE.test(existing)) {
+    const token = crypto.randomBytes(24).toString('hex')
+    const meta = makeMeta(kind, token, { now, ttlDays })
+    atomicWrite0600(tf, token)
+    atomicWrite0600(mf, JSON.stringify(meta, null, 2) + '\n')
+    const mtimeMs = fs.statSync(mf).mtimeMs
+    return { kind, token, meta, mtimeMs, generated: true }
+  }
+
+  if (!fs.existsSync(mf)) {
+    let issuedAt = now
+    try {
+      const st = fs.statSync(tf)
+      if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) issuedAt = Math.min(now, Math.floor(st.mtimeMs))
+    } catch {}
+    const meta = makeMeta(kind, existing, { now: issuedAt, ttlDays })
+    atomicWrite0600(mf, JSON.stringify(meta, null, 2) + '\n')
+    const mtimeMs = fs.statSync(mf).mtimeMs
+    return { kind, token: existing, meta, mtimeMs, generated: false, backfilled: true }
+  }
+
+  try {
+    const { meta, mtimeMs } = readMetaFile(mf)
+    return { kind, token: existing, meta, mtimeMs, generated: false }
+  } catch {
+    return { kind, token: existing, meta: { invalid: true, expiresAt: 0 }, mtimeMs: -1, generated: false }
+  }
+}
+
+export function loadAllKeys(home, opts = {}) {
+  return {
+    owner: ensureKey(home, 'owner', opts),
+    spectator: ensureKey(home, 'spectator', opts),
+    plugin: ensureKey(home, 'plugin', opts),
+  }
+}
+
+/**
+ * Re-reads `.meta.json` if its mtime changed on disk (e.g., admin or test updated expiry).
+ * Fails closed (returns invalid/expired meta) if `.meta.json` was removed or corrupted.
+ */
+export function refreshKeyMeta(home, entry) {
+  const mf = metaPath(home, entry.kind)
+  try {
+    const st = fs.statSync(mf)
+    if (st.mtimeMs !== entry.mtimeMs) {
+      entry.meta = JSON.parse(fs.readFileSync(mf, 'utf8'))
+      entry.mtimeMs = st.mtimeMs
+    }
+  } catch {
+    entry.meta = { invalid: true, expiresAt: 0 }
+    entry.mtimeMs = -1
+  }
+  return entry.meta
+}
+
+/**
+ * Returns true if the key metadata is missing, malformed, fingerprint-mismatched, or past expiresAt.
+ */
+export function isKeyExpired(meta, token, now = Date.now()) {
+  if (!meta || typeof meta !== 'object' || meta.invalid) return true
+  if (typeof meta.expiresAt !== 'number' || !Number.isFinite(meta.expiresAt)) return true
+  if (meta.fingerprint && token && meta.fingerprint !== fingerprint(token)) return true
+  return now >= meta.expiresAt
+}
+
+export function writeRotatedKey(home, kind, { ttlDays = defaultTtlDays(), now = Date.now() } = {}) {
+  const tf = tokenPath(home, kind)
+  const mf = metaPath(home, kind)
+  let oldToken = ''
+  try {
+    oldToken = fs.readFileSync(tf, 'utf8').trim()
+  } catch {}
+  const oldFp = TOKEN_HEX_RE.test(oldToken) ? fingerprint(oldToken) : null
+  const token = crypto.randomBytes(24).toString('hex')
+  const meta = makeMeta(kind, token, { now, ttlDays })
+  atomicWrite0600(tf, token)
+  atomicWrite0600(mf, JSON.stringify(meta, null, 2) + '\n')
+  return {
+    kind,
+    token,
+    oldToken: TOKEN_HEX_RE.test(oldToken) ? oldToken : null,
+    oldFingerprint: oldFp,
+    newFingerprint: meta.fingerprint,
+    length: token.length,
+    meta,
+  }
+}
+
+// ---- Local At-Rest Encryption (AES-256-GCM via ~/.agenthub/vault.key) ----
+
+const VAULT_SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4))
+const vaultSleepSync = (ms) => { if (ms > 0) Atomics.wait(VAULT_SLEEP_ARR, 0, 0, Math.ceil(ms)) }
+const VAULT_LOCK_DEFAULTS = Object.freeze({ timeoutMs: 10_000, staleMs: 15_000, liveStaleMs: 60_000, retryMinMs: 5, retryMaxMs: 50 })
+const VAULT_REAP_LIVE_MS = 15_000
+
+function vaultPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false
+  try { process.kill(pid, 0) } catch (e) { return e?.code === 'EPERM' }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const rp = stat.lastIndexOf(')')
+    if (rp >= 0 && stat.slice(rp + 2, rp + 3) === 'Z') return false
+  } catch {}
+  return true
+}
+
+function inspectVaultLock(lockPath, staleMs, liveStaleMs = staleMs) {
+  let st
+  try { st = fs.lstatSync(lockPath) } catch (e) { if (e?.code === 'ENOENT') return { exists: false }; throw e }
+  let meta = null
+  try { const raw = fs.readFileSync(lockPath, 'utf8').trim(); if (raw) meta = JSON.parse(raw) } catch {}
+  const token = typeof meta?.token === 'string' ? meta.token : null
+  const age = Date.now() - st.mtimeMs
+  const hasPid = !!meta && Number.isInteger(meta.pid)
+  const stale = hasPid ? (!vaultPidAlive(meta.pid) || age >= liveStaleMs) : age >= staleMs
+  return { exists: true, stale, st, token }
+}
+
+function unlinkVaultLockIfOwned(p, st, token) {
+  try {
+    const cur = inspectVaultLock(p, Infinity, Infinity)
+    if (cur.exists && cur.token === token && cur.st.ino === st.ino && cur.st.dev === st.dev) fs.unlinkSync(p)
+  } catch {}
+}
+
+function reapStaleVaultLock(lockPath, seen, staleMs, liveStaleMs) {
+  const reapPath = `${lockPath}.reap`
+  const reapToken = crypto.randomBytes(8).toString('hex')
+  let fd
+  try {
+    fd = fs.openSync(reapPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e
+    const r = inspectVaultLock(reapPath, staleMs, VAULT_REAP_LIVE_MS)
+    if (r.stale) {
+      try {
+        const again = fs.lstatSync(reapPath)
+        if (again.ino === r.st.ino && again.dev === r.st.dev) fs.unlinkSync(reapPath)
+      } catch {}
+    }
+    return false
+  }
+  let mine = null
+  try {
+    mine = fs.fstatSync(fd)
+    fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: reapToken, createdAt: Date.now() }) + '\n')
+    const cur = inspectVaultLock(lockPath, staleMs, liveStaleMs)
+    if (cur.exists && cur.stale && cur.st.ino === seen.st.ino && cur.st.dev === seen.st.dev && cur.token === seen.token) {
+      try { fs.unlinkSync(lockPath); return true } catch (e) { if (e?.code === 'ENOENT') return false; throw e }
+    }
+    return false
+  } finally {
+    try { fs.closeSync(fd) } catch {}
+    if (mine) unlinkVaultLockIfOwned(reapPath, mine, reapToken)
+  }
+}
+
+export function withVaultKeyLock(home, fn, opts = {}) {
+  const o = { ...VAULT_LOCK_DEFAULTS, ...opts }
+  const lockPath = vaultKeyLockPath(home)
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + o.timeoutMs
+  const token = crypto.randomBytes(8).toString('hex')
+  let attempt = 0
+  let release = null
+  for (;;) {
+    let fd = -1
+    try {
+      fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+      const st = fs.fstatSync(fd)
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }) + '\n')
+      fs.closeSync(fd); fd = -1
+      release = () => unlinkVaultLockIfOwned(lockPath, st, token)
+      break
+    } catch (e) {
+      if (fd >= 0) { try { fs.closeSync(fd) } catch {}; try { fs.unlinkSync(lockPath) } catch {} }
+      if (e?.code !== 'EEXIST') throw e
+    }
+    const info = inspectVaultLock(lockPath, o.staleMs, o.liveStaleMs)
+    if (!info.exists) continue
+    if (info.stale && reapStaleVaultLock(lockPath, info, o.staleMs, o.liveStaleMs)) continue
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw Object.assign(new Error(`vault.key 락 획득 시간 초과 (${lockPath})`), { code: 'ELOCKTIMEOUT' })
+    const base = Math.min(o.retryMaxMs, o.retryMinMs * 1.5 ** Math.min(attempt++, 8))
+    vaultSleepSync(Math.min(remaining, Math.floor(base) + Math.floor(Math.random() * o.retryMinMs)))
+  }
+  try {
+    return fn()
+  } finally {
+    release()
+  }
+}
+
+function readVaultKeyState(vf) {
+  let buf
+  try {
+    buf = fs.readFileSync(vf)
+  } catch (e) {
+    if (e?.code === 'ENOENT') return { state: 'missing' }
+    throw e
+  }
+  const trimmed = buf.toString('utf8').trim()
+  if (VAULT_HEX_RE.test(trimmed)) return { state: 'valid', key: Buffer.from(trimmed, 'hex') }
+  if (trimmed.length === 0) return { state: 'empty', rawBuf: buf }
+  return { state: 'corrupt' }
+}
+
+/**
+ * Ensures the 32-byte (64 lowercase hex) local vault key exists with mode 0600.
+ * - Fast path: if a valid 64-hex key is already on disk, returns it immediately without locking.
+ * - Missing or empty (0-byte / whitespace-only) vault.key is serialized under `vault.key.lock`
+ *   so concurrent processes never race or diverge on different keys.
+ * - Empty vault.key: if `allowEmptyRegenerate === false`, refuses with `EVAULTKEYEMPTY` without
+ *   modifying disk; otherwise backs up the empty file (`vault.key.empty.*.bak`, 0600), atomically
+ *   writes a fresh key, and logs a secret-free warning to stderr.
+ * - Non-empty malformed vault.key always fails closed.
+ */
+export function ensureVaultKey(home, opts = {}) {
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 })
+  const vf = vaultKeyPath(home)
+  const initial = readVaultKeyState(vf)
+  if (initial.state === 'valid') return initial.key
+  if (initial.state === 'corrupt') {
+    throw new Error('vault.key 형식이 손상되었습니다 (64자 hex 필요)')
+  }
+
+  return withVaultKeyLock(home, () => {
+    const cur = readVaultKeyState(vf)
+    if (cur.state === 'valid') return cur.key
+    if (cur.state === 'corrupt') {
+      throw new Error('vault.key 형식이 손상되었습니다 (64자 hex 필요)')
+    }
+    if (cur.state === 'empty') {
+      if (opts.allowEmptyRegenerate === false) {
+        throw Object.assign(
+          new Error(`빈(0바이트) vault.key가 감지되어 재생성을 거부했습니다 (${vf}). 명시적 재생성 또는 백업 복구가 필요합니다.`),
+          { code: 'EVAULTKEYEMPTY' },
+        )
+      }
+      const backupPath = path.join(
+        home,
+        `vault.key.empty.${Date.now()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.bak`,
+      )
+      atomicWrite0600(backupPath, cur.rawBuf)
+      const hex = crypto.randomBytes(32).toString('hex')
+      atomicWrite0600(vf, hex)
+      console.error(
+        `[vault] 경고: 빈(0바이트) vault.key를 백업(${backupPath}) 후 새 키로 재생성했습니다 (${vf}). 기존 암호화된 토큰을 복호화하지 못할 수 있습니다.`,
+      )
+      return Buffer.from(hex, 'hex')
+    }
+    const hex = crypto.randomBytes(32).toString('hex')
+    atomicWrite0600(vf, hex)
+    return Buffer.from(hex, 'hex')
+  }, opts.lockOpts)
+}
+
+export function rotateVaultKey(home) {
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 })
+  const vf = vaultKeyPath(home)
+  return withVaultKeyLock(home, () => {
+    const hex = crypto.randomBytes(32).toString('hex')
+    atomicWrite0600(vf, hex)
+    return Buffer.from(hex, 'hex')
+  })
+}
+
+export const isEncrypted = (val) => typeof val === 'string' && val.startsWith(ENC_PREFIX)
+export const roomTokenAad = (roomId, personId) => `room:${roomId}:${personId}`
+export const seatCodeAad = (roomId, personName) => `seat:${roomId}:${personName}`
+
+export function encryptSecret(plaintext, keyBuf, aad = '') {
+  if (!Buffer.isBuffer(keyBuf) || keyBuf.length !== 32) throw new Error('Invalid AES-256-GCM key')
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv)
+  if (aad) cipher.setAAD(Buffer.from(String(aad), 'utf8'))
+  const ct = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return `${ENC_PREFIX}${iv.toString('base64url')}.${tag.toString('base64url')}.${ct.toString('base64url')}`
+}
+
+export function decryptSecret(value, keyBuf, aad = '') {
+  if (!isEncrypted(value)) throw new Error('Not an enc:v1 ciphertext')
+  if (!Buffer.isBuffer(keyBuf) || keyBuf.length !== 32) throw new Error('Invalid AES-256-GCM key')
+  const parts = value.slice(ENC_PREFIX.length).split('.')
+  if (parts.length !== 3) throw new Error('Malformed enc:v1 payload')
+  const iv = Buffer.from(parts[0], 'base64url')
+  const tag = Buffer.from(parts[1], 'base64url')
+  const ct = Buffer.from(parts[2], 'base64url')
+  if (iv.length !== 12 || tag.length !== 16) throw new Error('Invalid GCM IV or auth tag length')
+  const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv)
+  if (aad) decipher.setAAD(Buffer.from(String(aad), 'utf8'))
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8')
+}
+
+export function decryptMaybeLegacy(value, keyBuf, aad = '') {
+  if (isEncrypted(value)) return { value: decryptSecret(value, keyBuf, aad), wasLegacy: false }
+  return { value: String(value), wasLegacy: true }
+}
+
+// ---- Encrypted Seat File Helpers (plugin-seats-<harness>.json) ----
+
+export function readEncryptedSeats(home, filePath, keyBuf = null) {
+  let raw
+  try {
+    raw = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  } catch {
+    return {}
+  }
+  if (!raw || typeof raw !== 'object') return {}
+  const k = keyBuf || ensureVaultKey(home)
+  const out = {}
+  for (const [roomId, map] of Object.entries(raw)) {
+    if (!map || typeof map !== 'object') continue
+    for (const [personName, val] of Object.entries(map)) {
+      if (typeof val !== 'string' || !val) continue
+      try {
+        const dec = decryptMaybeLegacy(val, k, seatCodeAad(roomId, personName))
+        ;(out[roomId] ??= {})[personName] = dec.value
+      } catch {
+        // Corrupt or mismatched seat ciphertext: ignore entry so caller treats seat as absent.
+      }
+    }
+  }
+  return out
+}
+
+export function writeEncryptedSeats(home, filePath, plainSeats, keyBuf = null) {
+  const k = keyBuf || ensureVaultKey(home)
+  const enc = {}
+  for (const [roomId, map] of Object.entries(plainSeats || {})) {
+    if (!map || typeof map !== 'object') continue
+    const entries = Object.entries(map).filter(([, v]) => typeof v === 'string' && v.length > 0)
+    if (!entries.length) continue
+    enc[roomId] = {}
+    for (const [personName, code] of entries) {
+      enc[roomId][personName] = encryptSecret(code, k, seatCodeAad(roomId, personName))
+    }
+  }
+  atomicWrite0600(filePath, JSON.stringify(enc))
+}
+
+/**
+ * Encrypts any legacy plaintext entries in existing plugin-seats-*.json files under `home`.
+ */
+export function migrateLegacySeats(home, keyBuf = null) {
+  const k = keyBuf || ensureVaultKey(home)
+  let migratedFiles = 0
+  let entries
+  try {
+    entries = fs.readdirSync(home)
+  } catch {
+    return 0
+  }
+  for (const name of entries) {
+    if (!/^plugin-seats-[a-z0-9_-]+\.json$/.test(name)) continue
+    const fp = path.join(home, name)
+    let raw
+    try {
+      raw = JSON.parse(fs.readFileSync(fp, 'utf8'))
+    } catch {
+      continue
+    }
+    let hasLegacy = false
+    for (const map of Object.values(raw || {})) {
+      if (!map || typeof map !== 'object') continue
+      for (const val of Object.values(map)) {
+        if (typeof val === 'string' && val && !isEncrypted(val)) {
+          hasLegacy = true
+          break
+        }
+      }
+      if (hasLegacy) break
+    }
+    if (hasLegacy) {
+      const plain = readEncryptedSeats(home, fp, k)
+      writeEncryptedSeats(home, fp, plain, k)
+      migratedFiles++
+    }
+  }
+  return migratedFiles
+}
+
+// ---- Participant Token Reissue & Seat Sync ----
+
+/**
+ * Reissues fresh 32-hex participant tokens for every participant in every room JSON under
+ * `home/rooms/*.json`, encrypts them with AES-256-GCM, and synchronizes + encrypts all
+ * `home/plugin-seats-*.json` files for active `machine === 'tool'` participants.
+ *
+ * Preserves all room data (messages, metadata, people names/ids/states/seen/etc.).
+ */
+export function rotateParticipantsAndSeats(home, port, keyBuf = null) {
+  const k = keyBuf || ensureVaultKey(home)
+  const roomsDir = path.join(home, 'rooms')
+  fs.mkdirSync(roomsDir, { recursive: true, mode: 0o700 })
+
+  // Map `${roomId}\0${personName}` -> { roomId, name, harness, code }
+  const activeToolSeats = new Map()
+  let roomsRotated = 0
+  let participantsRotated = 0
+
+  for (const f of fs.readdirSync(roomsDir)) {
+    if (!f.endsWith('.json')) continue
+    const rf = path.join(roomsDir, f)
+    const r = JSON.parse(fs.readFileSync(rf, 'utf8'))
+    if (!r || !Array.isArray(r.people)) continue
+    for (const p of r.people) {
+      const newPlain = crypto.randomBytes(16).toString('hex')
+      if (p.machine === 'tool' && p.state !== 'left') {
+        const harness = String(p.harness || 'tool').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'tool'
+        activeToolSeats.set(`${r.id}\0${p.name}`, {
+          roomId: r.id,
+          name: p.name,
+          harness,
+          code: `${port}.${r.id}.${newPlain}`,
+        })
+      }
+      p.token = encryptSecret(newPlain, k, roomTokenAad(r.id, p.id))
+      participantsRotated++
+    }
+    atomicWrite0600(rf, JSON.stringify(r))
+    roomsRotated++
+  }
+
+  // Collect all harnesses that either already have a seat file or have an active tool participant
+  const harnesses = new Set()
+  for (const name of fs.readdirSync(home)) {
+    const m = /^plugin-seats-([a-z0-9_-]+)\.json$/.exec(name)
+    if (m) harnesses.add(m[1])
+  }
+  for (const entry of activeToolSeats.values()) {
+    if (entry.harness) harnesses.add(entry.harness)
+  }
+
+  const syncedSeatFiles = []
+  let totalSeatsSynced = 0
+  for (const harness of [...harnesses].sort()) {
+    const sf = path.join(home, `plugin-seats-${harness}.json`)
+    const existing = fs.existsSync(sf) ? readEncryptedSeats(home, sf, k) : {}
+    const next = {}
+
+    // Keep & refresh any previously tracked seat that is still active in that room
+    for (const [roomId, map] of Object.entries(existing)) {
+      for (const personName of Object.keys(map)) {
+        const active = activeToolSeats.get(`${roomId}\0${personName}`)
+        if (active) {
+          ;(next[roomId] ??= {})[personName] = active.code
+        }
+      }
+    }
+
+    // Ensure every active tool participant for this harness has an up-to-date seat entry
+    for (const entry of activeToolSeats.values()) {
+      if (entry.harness === harness) {
+        ;(next[entry.roomId] ??= {})[entry.name] = entry.code
+      }
+    }
+
+    writeEncryptedSeats(home, sf, next, k)
+    const count = Object.values(next).reduce((acc, m) => acc + Object.keys(m).length, 0)
+    totalSeatsSynced += count
+    syncedSeatFiles.push({ file: path.basename(sf), harness, seats: count })
+  }
+
+  return {
+    roomsRotated,
+    participantsRotated,
+    totalSeatsSynced,
+    syncedSeatFiles,
+  }
+}
+
+/**
+ * Returns safe, secret-free key and vault status for `hub keys`.
+ */
+export function inspectKeyStatus(home, now = Date.now()) {
+  const keys = {}
+  for (const kind of KEY_KINDS) {
+    const tf = tokenPath(home, kind)
+    const mf = metaPath(home, kind)
+    let tok = ''
+    try {
+      tok = fs.readFileSync(tf, 'utf8').trim()
+    } catch {}
+    const present = TOKEN_HEX_RE.test(tok)
+    let meta = null
+    try {
+      meta = JSON.parse(fs.readFileSync(mf, 'utf8'))
+    } catch {}
+    const expired = !present || isKeyExpired(meta, tok, now)
+    const daysLeft = meta && typeof meta.expiresAt === 'number' ? Number(((meta.expiresAt - now) / MS_PER_DAY).toFixed(2)) : null
+    keys[kind] = {
+      present,
+      length: tok.length,
+      fingerprint: present ? `sha256:${fingerprint(tok)}` : null,
+      issuedAt: meta?.issuedAtIso || (meta?.issuedAt ? new Date(meta.issuedAt).toISOString() : null),
+      expiresAt: meta?.expiresAtIso || (meta?.expiresAt ? new Date(meta.expiresAt).toISOString() : null),
+      ttlDays: meta?.ttlDays ?? null,
+      daysLeft,
+      expired,
+    }
+  }
+  const vf = vaultKeyPath(home)
+  let vault = { present: false, bytes: 0, fingerprint: null }
+  try {
+    const raw = fs.readFileSync(vf, 'utf8').trim()
+    if (VAULT_HEX_RE.test(raw)) {
+      vault = { present: true, bytes: 32, fingerprint: `sha256:${fingerprint(raw)}` }
+    }
+  } catch {}
+  return { keys, vault }
+}

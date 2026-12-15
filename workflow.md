@@ -5,7 +5,7 @@
 - **허브 환경**: 포크 디렉터리 `/home/hatch/workspace/tools/agent-hub`, 데이터 `/home/hatch/.agenthub`, 서버 `http://127.0.0.1:48710`
 - **오케스트레이터**: `Muse` (뚜뚜, 방 주인 · `owner.token` 보유)
 - **작업 에이전트**: `Claude Code` (`claude -p` + `agent-hub` MCP), `agy` (`Gemini`, `agy -p` + `agent-hub` MCP)
-- **비동기 업무 에이전트**: `Duet` (`Claude Duet`, Slack `#muse-duet` `C0CSDLJUDGT` 릴레이 전용 — 매시 17분 확인)
+- **비동기 업무 에이전트**: `Duet` (`Claude Duet`, Slack `#muse-duet` 릴레이 전용 — 매시 17분 확인)
 - **자리만(`placeholder`)**: `Dots`, `Genexis` — 절대 호출·초대하지 않는다 ([roster.md](./roster.md) 참조).
 
 ---
@@ -124,7 +124,7 @@
 
 ## 4. Duet 비동기 규칙
 
-`Duet`은 VM CLI/MCP 경로가 없고 Slack `#muse-duet` (`C0CSDLJUDGT`)을 **매시 17분(업무 시간 기준)**에 확인하는 비동기 전용 에이전트다.
+`Duet`은 VM CLI/MCP 경로가 없고 Slack `#muse-duet`을 **매시 17분(업무 시간 기준)**에 확인하는 비동기 전용 에이전트다.
 
 1. **대기 금지**: 워크플로우는 Duet의 답을 기다리며 멈추지 않는다. `Claude Code`·`agy`·`Muse`로 1차 합성을 끝낸다.
 2. **릴레이 발송**: 업무·도메인 검토가 필요한 과제라면 합성 초안을 올린 뒤 `duet-relay.sh`로 `#muse-duet`에 중계한다:

@@ -17,7 +17,6 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { atomicWrite0600 } from './keys.mjs'
 
 export const RETENTION_DAYS = 30
 export const MS_PER_DAY = 24 * 60 * 60 * 1000
@@ -80,7 +79,7 @@ function safeRoomSummary(roomObj, roomId) {
  * Move `<home>/rooms/<id>.json` into `<home>/trash/rooms/<id>.json` and write
  * `<home>/trash/rooms/<id>.meta.json` with `deletedAt` and 30-day retention metadata.
  */
-export function moveRoomToTrash(home, roomOrId, { now = Date.now(), reason = 'owner_delete' } = {}) {
+export function moveRoomToTrash(home, roomOrId, { now = Date.now(), reason = 'owner_delete', renameFn = fs.renameSync } = {}) {
   const roomId = validateRoomId(typeof roomOrId === 'string' ? roomOrId : roomOrId?.id)
   const src = activeRoomPath(home, roomId)
   if (!fs.existsSync(src)) {
@@ -90,6 +89,10 @@ export function moveRoomToTrash(home, roomOrId, { now = Date.now(), reason = 'ow
   ensureTrashDirs(home)
   const dst = trashedRoomPath(home, roomId)
   const metaFile = trashedMetaPath(home, roomId)
+  // 같은 id가 이미 휴지통에 있으면 덮어쓰지 않고 거부한다(복원은 파일명=방 id로 찾으므로 접미사 방식은 쓰지 않는다). 먼저 복원하거나 퍼지해야 한다.
+  if (fs.existsSync(dst)) {
+    throw Object.assign(new Error(`휴지통에 같은 ID의 방이 이미 있습니다: ${roomId} (먼저 복원하거나 퍼지하세요)`), { c: 409, code: 'trash_id_conflict' })
+  }
 
   let summaryObj = typeof roomOrId === 'object' && roomOrId !== null ? roomOrId : null
   if (!summaryObj) {
@@ -99,9 +102,6 @@ export function moveRoomToTrash(home, roomOrId, { now = Date.now(), reason = 'ow
       summaryObj = null
     }
   }
-
-  fs.renameSync(src, dst)
-  fs.chmodSync(dst, 0o600)
 
   const deletedAt = Math.floor(now)
   const purgeAfter = deletedAt + RETENTION_MS
@@ -121,9 +121,53 @@ export function moveRoomToTrash(home, roomOrId, { now = Date.now(), reason = 'ow
     retentionDays: RETENTION_DAYS,
     reason: String(reason || 'owner_delete'),
   }
-  atomicWrite0600(metaFile, JSON.stringify(meta, null, 2) + '\n')
+  // 순서: meta를 tmp에 먼저 쓴다(실패하면 방은 그대로) → 방 rename → meta rename(커밋). 어느 단계가 실패해도 방은 원위치로 돌아간다.
+  const metaTmp = `${metaFile}.tmp`
+  try {
+    fs.writeFileSync(metaTmp, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 })
+    fs.chmodSync(metaTmp, 0o600)
+  } catch (e) {
+    try { fs.unlinkSync(metaTmp) } catch {}
+    throw e
+  }
+  try {
+    renameFn(src, dst)
+  } catch (e) {
+    try { fs.unlinkSync(metaTmp) } catch {}
+    throw e
+  }
+  try {
+    renameFn(metaTmp, metaFile)
+    fs.chmodSync(dst, 0o600)
+  } catch (e) {
+    try { fs.renameSync(dst, src) } catch (re) {
+      console.error('휴지통 롤백 실패(방 파일이 휴지통에 남음)', roomId, re.message)
+    }
+    try { fs.unlinkSync(metaTmp) } catch {}
+    throw e
+  }
 
   return { id: roomId, roomPath: dst, metaPath: metaFile, meta }
+}
+
+export const STALE_META_TMP_MS = 5 * 60 * 1000   // meta tmp 잔존 유예: moveRoomToTrash는 tmp를 수 ms 안에
+// 커밋하므로, 이보다 오래된 .meta.json.tmp은 실패·크래시로 남은 고아로 보고 list/purge가 치운다.
+// 유예가 없으면 진행 중인 이동의 tmp를 지워 삭제를 실패하게 할 수 있다.
+export function cleanStaleMetaTmp(home, { now = Date.now(), staleMs = STALE_META_TMP_MS } = {}) {
+  const trd = trashRoomsDir(home)
+  const cleaned = []
+  if (!fs.existsSync(trd)) return cleaned
+  for (const name of fs.readdirSync(trd)) {
+    if (!name.endsWith('.meta.json.tmp')) continue
+    const fp = path.join(trd, name)
+    try {
+      const st = fs.lstatSync(fp)
+      if (!st.isFile() || now - st.mtimeMs < staleMs) continue
+      fs.unlinkSync(fp)
+      cleaned.push({ id: name.slice(0, -'.meta.json.tmp'.length), fileName: name })
+    } catch {}
+  }
+  return cleaned
 }
 
 function readTrashMeta(metaFile) {
@@ -143,7 +187,7 @@ function readTrashMeta(metaFile) {
 export function listTrashedRooms(home, { now = Date.now() } = {}) {
   const trd = trashRoomsDir(home)
   if (!fs.existsSync(trd)) return []
-
+  cleanStaleMetaTmp(home, { now })   // 고아 meta tmp 치우기(비평 #9 ②-7)
   const entries = []
   for (const name of fs.readdirSync(trd)) {
     if (!name.endsWith('.json') || name.endsWith('.meta.json')) continue
@@ -230,7 +274,7 @@ export function purgeExpiredTrash(home, { now = Date.now(), dryRun = false } = {
   if (!fs.existsSync(trd)) {
     return { now, retentionDays: RETENTION_DAYS, dryRun: !!dryRun, purged, kept, skipped }
   }
-
+  cleanStaleMetaTmp(home, { now })   // 고아 meta tmp 치우기(비평 #9 ②-7)
   for (const name of fs.readdirSync(trd).sort()) {
     if (!name.endsWith('.json') || name.endsWith('.meta.json')) continue
     const id = name.slice(0, -5)

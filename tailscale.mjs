@@ -36,7 +36,7 @@ export async function status() {
   const c = await cli(); if (!c) return { installed: false }
   const r = await ts(['status', '--json'], 8000); let j; try { j = JSON.parse(r.out) } catch { return { installed: true, running: false, error: (r.err || '').trim().slice(0, 200) } }
   const host = (p) => String(p.DNSName || '').replace(/\.$/, '')
-  const mine = new Set(); for (const m of settings().machines) if (m.ssh) { mine.add(m.ssh); const g = await run('ssh', ['-G', m.ssh], 4000); const h = /^hostname (.+)$/m.exec(g.out); if (h) mine.add(h[1].trim()) }   // ssh 별칭(예: mac-one)은 실제 주소로 풀어 비교
+  const mine = new Set(); for (const m of settings().machines) if (m.ssh) { mine.add(m.ssh); const g = await run('ssh', ['-G', '--', m.ssh], 4000); const h = /^hostname (.+)$/m.exec(g.out); if (h) mine.add(h[1].trim()) }   // ssh 별칭(예: mac-one)은 실제 주소로 풀어 비교
   const peers = Object.values(j.Peer || {}).filter((p) => ['macOS', 'linux', 'windows'].includes(p.OS)).map((p) => ({ name: p.HostName, dns: host(p), os: p.OS, online: !!p.Online, added: mine.has(host(p)) || mine.has(p.HostName) || (p.TailscaleIPs || []).some((ip) => mine.has(ip)) }))
   const sv = served()
   return { installed: true, running: j.BackendState === 'Running', state: j.BackendState, self: { name: j.Self?.HostName, dns: host(j.Self || {}) }, serve: sv ? { on: true, url: sv.url } : { on: false }, peers }
@@ -67,9 +67,11 @@ export function qrSvg(text) {
 }
 
 // 같은 tailnet의 PC를 SSH로 붙인다: 접속 시험(BatchMode, 비밀번호 묻지 않음)이 되면 설정에 넣는다
+// 호스트가 '-'로 시작하면 ssh가 옵션(-oProxyCommand=… 등)으로 읽는다 → 첫 글자는 영숫자만, 그리고 호출에는 항상 '--'를 앞세운다.
+export const SSH_HOST_RE = /^[a-z0-9][a-z0-9.-]*$/i
 export async function addPeer(dns, label) {
-  if (!/^[a-z0-9.-]+$/i.test(dns || '')) throw new Error('기기 주소가 올바르지 않습니다')
-  const t = await run('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', dns, 'echo ok'], 15000)
+  if (!SSH_HOST_RE.test(dns || '')) throw new Error('기기 주소가 올바르지 않습니다')
+  const t = await run('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '--', dns, 'echo ok'], 15000)
   if (t.code !== 0 || !/ok/.test(t.out)) throw new Error(`SSH로 들어가지 못했습니다. 그 PC에서 원격 로그인(SSH)을 켜고, 이 PC의 SSH 키를 등록해 주세요. (${(t.err || '').trim().split('\n').pop().slice(0, 160)})`)
   const f = path.join(HOME, 'config.json'); let c = {}
   try { c = JSON.parse(fs.readFileSync(f, 'utf8')) } catch (e) { if (fs.existsSync(f)) throw new Error('설정 파일을 읽지 못해 건드리지 않았습니다') }

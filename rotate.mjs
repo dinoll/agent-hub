@@ -18,12 +18,14 @@ import {
   ensureVaultKey,
   fingerprint,
   preparseRooms,
+  pruneCorruptSeatBackups,
+  pruneVaultBackups,
   rotateParticipantsAndSeats,
   rotateVaultKey,
   vaultKeyPath,
   writeRotatedKey,
 } from './keys.mjs'
-import { acquireLock, rotateLockPath, seatsLockPath } from './seat-lock.mjs'
+import { acquireLock, bumpRotationEpoch, rotateLockPath, seatsLockPath } from './seat-lock.mjs'
 
 const sleep = (ms) => new Promise((k) => setTimeout(k, ms))
 
@@ -179,21 +181,32 @@ async function rotateHubLocked({
     }
     // 좌석 파일(plugin-seats-*.json)은 mcp.mjs keep()도 쓴다 → 키·vault·방·좌석 갱신 구간 전체를 좌석 락으로 직렬화한다.
     rotated = (() => {
-      if (!skipParticipants) {
-        preparseRooms(home)
-      }
+      const preParsedRooms = !skipParticipants ? preparseRooms(home) : null
       let vaultKey
+      let oldVaultKey = null
       let vaultBackupPath = null
       if (rekeyVault) {
-        const res = rotateVaultKey(home, { withMeta: true })
-        vaultKey = res.key
-        vaultBackupPath = res.backupPath
+        try {
+          const res = rotateVaultKey(home, { withMeta: true })
+          vaultKey = res.key
+          oldVaultKey = res.oldKey || null
+          vaultBackupPath = res.backupPath
+        } catch (err) {
+          if (err?.backupPath) {
+            throw new Error(
+              `vault.key 회전 실패 (기존 vault.key 백업: ${err.backupPath}): ${err?.message || err}`,
+              { cause: err },
+            )
+          }
+          throw err
+        }
       } else {
         vaultKey = ensureVaultKey(home)
       }
       const rotatedKeys = []
       const verifyPairs = [] // Held in-memory only for immediate post-rotation check; never returned or logged.
       let participants = null
+      let rotationEpoch = null
       let wroteAnyRoomOrSeat = false
 
       try {
@@ -213,25 +226,48 @@ async function rotateHubLocked({
 
         if (!skipParticipants) {
           participants = rotateParticipantsAndSeats(home, port, vaultKey, {
-            onBeforeWrite: () => { wroteAnyRoomOrSeat = true },
+            preParsedRooms,
+            oldVaultKey,
+            onAfterWrite: () => { wroteAnyRoomOrSeat = true },
           })
+          // P6: 방·좌석 회전이 끝난 뒤 epoch 쓰기만 실패해도 "회전 실패"로 보고하지 않는다.
+          // 회전은 완료된 것이고 epoch만 실패했음을 구분 보고한다.
+          try {
+            const epoch = bumpRotationEpoch(home)
+            rotationEpoch = { ok: true, epoch }
+          } catch (bumpErr) {
+            rotationEpoch = { ok: false, error: String(bumpErr?.message || bumpErr) }
+            console.error(`[rotate] 경고: 방·좌석 회전은 완료됐으나 회전 세대(epoch) 기록에 실패했습니다: ${bumpErr?.message || bumpErr}. 다음 좌석 keep의 stale 판정이 한 세대 늦어질 수 있습니다.`)
+          }
         }
       } catch (err) {
+        // 서버 키는 참가자 회전 전에 이미 바뀌고 롤백이 없다(P0 기존 동작) — 실패 보고에 고지한다.
+        const keysNote = rotatedKeys.length
+          ? ` 참고: 서버 키 ${rotatedKeys.length}종(${rotatedKeys.map((k) => k.kind).join(', ')})은 이미 회전되어 되돌려지지 않았습니다.`
+          : ''
         if (vaultBackupPath) {
+          let restoreErr = null
           if (!wroteAnyRoomOrSeat) {
             try {
               atomicWrite0600(vaultKeyPath(home), fs.readFileSync(vaultBackupPath))
-            } catch {}
+            } catch (re) {
+              restoreErr = re
+              console.error(`[rotate] 경고: vault.key 백업 복원 실패 (백업: ${vaultBackupPath}): ${re?.message || re}`)
+            }
           }
+          const restoreNote = restoreErr ? ` / vault.key 자동 복원도 실패: ${restoreErr?.message || restoreErr}` : ''
           throw new Error(
-            `키/방/좌석 회전 실패 (기존 vault.key 백업: ${vaultBackupPath}): ${err?.message || err}`,
+            `키/방/좌석 회전 실패 (기존 vault.key 백업: ${vaultBackupPath}${restoreNote})${keysNote}: ${err?.message || err}`,
             { cause: err },
           )
+        }
+        if (keysNote && err && typeof err === 'object') {
+          err.message = `${err.message}${keysNote}`
         }
         throw err
       }
 
-      return { vaultKey, vaultBackupPath, rotatedKeys, verifyPairs, participants }
+      return { vaultKey, vaultBackupPath, rotatedKeys, verifyPairs, participants, rotationEpoch }
     })()
   } catch (e) {
     // 서버를 이미 내렸는데 회전이 실패했다면 다운 상태로 남기지 않는다: 락을 풀고 서버를 다시 올린다(best effort).
@@ -243,7 +279,7 @@ async function rotateHubLocked({
     throw e
   }
   releaseSeats()
-  const { vaultKey, rotatedKeys, verifyPairs, participants } = rotated
+  const { vaultKey, vaultBackupPath, rotatedKeys, verifyPairs, participants, rotationEpoch } = rotated
 
   let serverAction = 'none'
   let serverPid = existingPid
@@ -284,6 +320,15 @@ async function rotateHubLocked({
       if (newRes.status !== 200) throw new Error(`회전 검증 실패(${pair.kind}): 새 키 HTTP ${newRes.status}`)
       if (oldStatus !== null && oldStatus !== 403) throw new Error(`회전 검증 실패(${pair.kind}): 구 키가 403이 아닌 HTTP ${oldStatus} 반환`)
     }
+    // R2: 라이브 검증까지 성공했으므로 방금 만든 vault.key 백업은 정리한다(실패 시에는 복구용으로 남긴다).
+    if (vaultBackupPath) {
+      try { fs.rmSync(vaultBackupPath, { force: true }) } catch {}
+    }
+  }
+  // R2: disk 모드 등 라이브 검증이 없는 경우에도 오래된/초과 백업이 무한 누적되지 않게 정리한다.
+  if (rekeyVault) {
+    pruneVaultBackups(home)
+    pruneCorruptSeatBackups(home)
   }
 
   return {
@@ -296,6 +341,7 @@ async function rotateHubLocked({
     rekeyedVault: !!rekeyVault,
     rotatedKeys,
     participants,
+    rotationEpoch,
     verified,
   }
 }

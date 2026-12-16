@@ -32,7 +32,10 @@ function toolName(raw, others) {   // 플러그인 참가자 이름: 주인·안
 const PLUG_HARNESS = (h) => String(h || 'tool').trim().slice(0, 20)
 const VERSION = appVersion(DIR) || '0'
 const CFG = settings()   // 사용자별 설정 ~/.agenttalk/config.json(없으면 예시값, 12-01 배포판)
-const machines = [{ id: 'local', label: (spawnSync('scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).stdout || os.hostname()).trim() }, ...CFG.machines]
+// ssh 대상이 '-'로 시작하면 ssh가 옵션(-oProxyCommand=… 등)으로 읽는다 → 그런 항목은 설정에서 걸러내고, 모든 ssh 호출에 '--'를 앞세운다.
+const okSshHost = (h) => typeof h === 'string' && /^[^\s-]\S*$/.test(h)
+const CFG_MACHINES = CFG.machines.filter((m) => { if (!m || (m.ssh != null && !okSshHost(m.ssh))) { console.error('설정의 PC를 건너뜀: ssh 주소가 올바르지 않습니다', m?.id); return false } return true })
+const machines = [{ id: 'local', label: (spawnSync('scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).stdout || os.hostname()).trim() }, ...CFG_MACHINES]
 const rooms = new Map()
 const serializeRoom = (r) => {
   const k = VAULT_KEY || (VAULT_KEY = ensureVaultKey(HOME))
@@ -150,9 +153,9 @@ function run(cmd, args, input, ms) {
   })
 }
 const SSH = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
-for (const m of CFG.machines) if (m.ssh) run('ssh', [...SSH, m.ssh, 'scutil --get ComputerName'], '', 15000).then((x) => { if (x.code === 0 && x.out.trim()) m.label = x.out.trim() })   // 원격 맥도 PC 이름으로
+for (const m of CFG_MACHINES) if (m.ssh) run('ssh', [...SSH, '--', m.ssh, 'scutil --get ComputerName'], '', 15000).then((x) => { if (x.code === 0 && x.out.trim()) m.label = x.out.trim() })   // 원격 맥도 PC 이름으로
 async function peersOf(m) { // 다른 컴퓨터의 쉬는 세션은 원격 제어로 닿지 않아 뺀다
-  const r = m.ssh ? await run('ssh', [...SSH, m.ssh, 'python3 -'], fs.readFileSync(path.join(DIR, 'peers.py'), 'utf8'), 20000) : process.env.AGENTTALK_LOCAL_PEERS === 'python' ? await run('python3', ['-'], fs.readFileSync(path.join(DIR, 'peers.py'), 'utf8'), 10000) : { out: JSON.stringify(localPeers()) }   // 이 PC는 Node로(파이썬 없이). 시험은 가짜 python3로
+  const r = m.ssh ? await run('ssh', [...SSH, '--', m.ssh, 'python3 -'], fs.readFileSync(path.join(DIR, 'peers.py'), 'utf8'), 20000) : process.env.AGENTTALK_LOCAL_PEERS === 'python' ? await run('python3', ['-'], fs.readFileSync(path.join(DIR, 'peers.py'), 'utf8'), 10000) : { out: JSON.stringify(localPeers()) }   // 이 PC는 Node로(파이썬 없이). 시험은 가짜 python3로
   try { const l = JSON.parse(r.out); return { id: m.id, label: m.label, error: null, sessions: (m.ssh ? l.filter((x) => x.status !== 'resting') : l).map((x) => ({ ...x, key: x.appId || x.sessionId, mux: x.appId ? 'Claude 앱' : '터미널', harness: 'claude', machine: m.id })) } } catch { return { id: m.id, label: m.label, error: '연결 안 됨', sessions: [] } }
 }
 // 오르카 세션(2026-12-01): 오르카가 띄운 Claude·Antigravity·Codex·Kimi 에이전트. 초대·차례는 서버가 오르카 메시지로 직접 보낸다
@@ -193,19 +196,19 @@ const savePids = () => { try { fs.writeFileSync(PIDF, JSON.stringify([...tunnels
 function tunnel(m) { // 끊기면 아래 점검이 5초 간격으로 다시 연다
   if (tunnels.has(m.id) || Date.now() - (tried.get(m.id) || 0) < 5000) return
   tried.set(m.id, Date.now())
-  const c = spawn('ssh', [...SSH, '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2', '-R', `127.0.0.1:${RPORT}:127.0.0.1:${PORT}`, m.ssh], { stdio: 'ignore' })
+  const c = spawn('ssh', [...SSH, '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2', '-R', `127.0.0.1:${RPORT}:127.0.0.1:${PORT}`, '--', m.ssh], { stdio: 'ignore' })
   const gone = () => { if (tunnels.get(m.id) === c) { tunnels.delete(m.id); savePids() } }
   tunnels.set(m.id, c); savePids(); c.on('error', gone); c.on('close', gone)
 }
 async function link(m, alive) { // 명령 파일을 상대 컴퓨터에 두고 통로를 연다
   const cli = fs.readFileSync(path.join(DIR, 'remote', 'agenttalk'), 'utf8')   // 원격 PC용 참가자 명령(파이썬 표준 라이브러리만)
-  const put = await run('ssh', [...SSH, m.ssh, 'umask 077; mkdir -p ~/.agenttalk && cat > ~/.agenttalk/agenttalk.new && chmod 700 ~/.agenttalk/agenttalk.new && mv ~/.agenttalk/agenttalk.new ~/.agenttalk/agenttalk'], cli, 20000)
+  const put = await run('ssh', [...SSH, '--', m.ssh, 'umask 077; mkdir -p ~/.agenttalk && cat > ~/.agenttalk/agenttalk.new && chmod 700 ~/.agenttalk/agenttalk.new && mv ~/.agenttalk/agenttalk.new ~/.agenttalk/agenttalk'], cli, 20000)
   if (alive && !alive()) return
   if (put.code !== 0) throw new Error('SSH 연결 안 됨')
   for (let i = 0; i < 12; i++) { // 상대 쪽에서 우리 서버가 실제로 보이는지 확인
     if (alive && !alive()) return
     tunnel(m)
-    const x = await run('ssh', [...SSH, m.ssh, `curl -s -m 3 http://127.0.0.1:${RPORT}/api/hello`], '', 12000)
+    const x = await run('ssh', [...SSH, '--', m.ssh, `curl -s -m 3 http://127.0.0.1:${RPORT}/api/hello`], '', 12000)
     if (x.out.includes('"agenttalk"')) return
     if (alive && !alive()) return
     await new Promise((k) => setTimeout(k, 1500))
@@ -327,15 +330,68 @@ function detectTailnetHosts() {
 }
 const EXTRA_HOSTS = detectTailnetHosts()
 const allowedHost = (h) => !!h && ([`127.0.0.1:${PORT}`, `127.0.0.1:${RPORT}`, `localhost:${PORT}`, tsHost()].includes(h) || EXTRA_HOSTS.has(h))
+// 비밀값 게시 가드(DLP, 데모#17): 글에 토큰·API 키·개인 키가 든 채로 방에 올라가는 것을 막는다.
+// 패턴은 접두사가 뚜렷하고 길이·문자 조건이 있는 것만 둔다(오탐 방지). 좌석 코드(`포트.방id.48자리hex`)·열쇠 지문·일반 해시·긴 kebab-case 단어는 걸리지 않는다.
+const SECRET_PATTERNS = [
+  ['slack', /\bxox[abprs]-[A-Za-z0-9-]{10,}|\bxapp-[A-Za-z0-9-]{10,}/],
+  ['github', /\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}/],
+  ['api-key', /\bsk-(?:ant-|proj-|svcacct-|admin-)?(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{32,}/],   // 숫자가 하나도 없는 긴 단어(sk-some-long-identifier)는 키가 아니다
+  ['stripe', /\b[sr]k_live_[A-Za-z0-9]{16,}/],
+  ['aws', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
+  ['google', /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ['private-key', /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/],
+]
+export const scanSecrets = (text) => SECRET_PATTERNS.filter(([, re]) => re.test(String(text || ''))).map(([k]) => k)
+// 에이전트가 올리는 글(say·post·aside·fix)은 막지 않고 값만 가려서 올린다(차례가 멈추지 않게). 방 주인이 직접 쓰는 tell은 거부해서 고치게 한다.
+function redactSecrets(text) {
+  let out = String(text || ''); const kinds = []
+  for (const [k, re] of SECRET_PATTERNS) {
+    const g = new RegExp(re.source, 'g')
+    if (!g.test(out)) continue
+    kinds.push(k)
+    out = k === 'private-key' ? out.replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g, `[비밀값 가림:${k}]`) : out.replace(new RegExp(re.source, 'g'), `[비밀값 가림:${k}]`)
+  }
+  return { text: out, kinds }
+}
+const guardText = (text, who) => { const x = redactSecrets(text); if (x.kinds.length) console.error(new Date().toISOString(), '비밀값 가림', who, x.kinds.join(',')); return x }
 const bad = (m, c = 400) => Object.assign(new Error(m), { c })
-http.createServer(async (q, s) => {
+// 본문 읽기(데모#10): 한도를 넘으면 413을 보낸 뒤 요청 스트림(소켓)을 끊어 나머지 업로드를 받지 않는다.
+// 응답이 먼저 나갈 수 있게 잠깐(grace) 뒤에 끊는다. Content-Length가 이미 한도를 넘으면 읽지도 않는다.
+const BODY_CLOSE_GRACE_MS = 100
+function readBody(q, s, max) {
+  return new Promise((ok, no) => {
+    const bs = []; let n = 0, over = false
+    const reject = () => {
+      if (over) return; over = true; bs.length = 0; q.pause()
+      try { s.setHeader('connection', 'close') } catch {}
+      const kill = () => setTimeout(() => { try { q.destroy() } catch {} }, BODY_CLOSE_GRACE_MS).unref()
+      s.once('finish', kill); s.once('close', () => { try { q.destroy() } catch {} })
+      no(bad('글이 너무 깁니다', 413))
+    }
+    if (Number(q.headers['content-length']) > max) return reject()
+    q.on('data', (d) => { if (over) return; n += d.length; if (n > max) return reject(); bs.push(d) })
+    q.on('end', () => { if (!over) ok(Buffer.concat(bs)) })
+    q.on('error', (e) => no(e)); q.on('close', () => { if (!q.complete && !over) no(bad('요청이 끊겼습니다')) })
+  })
+}
+const WAIT_MS = Number(process.env.AGENTTALK_WAIT_MS || 25000)
+// /wait가 실제로 바꿀 수 있는 상태의 지문: 이게 달라졌을 때만 방 파일을 쓴다(데모#7).
+const waitSig = (r, p) => [p.state, p.error, p.given, p.parked, p.seen, r.status, r.turn, r.turnAt, r.round, r.hops, r.messages.length, (r.queue || []).join(','), JSON.stringify(r.active || null)].join('|')
+const HEADERS_TIMEOUT_MS = Number(process.env.AGENTTALK_HEADERS_TIMEOUT_MS || 15000), REQUEST_TIMEOUT_MS = Number(process.env.AGENTTALK_REQUEST_TIMEOUT_MS || 60000)
+const ASIDE_REQ_KEEP = 32   // 참가자별로 기억하는 최근 /aside req id 수
+http.createServer({ connectionsCheckingInterval: Math.max(250, Math.min(5000, HEADERS_TIMEOUT_MS)), headersTimeout: HEADERS_TIMEOUT_MS, requestTimeout: REQUEST_TIMEOUT_MS }, async (q, s) => {
   const send = (j, c = 200) => { if (s.writableEnded) return; s.writeHead(c, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); s.end(JSON.stringify(j)) }
   try {
     if (!allowedHost(q.headers.host)) throw bad('허용되지 않은 주소', 403)   // localhost + Tailscale serve/IP/hostname 허용
     const u = new URL(q.url, 'http://x'), seg = u.pathname.split('/').filter(Boolean)
     if (q.method === 'GET' && u.pathname === '/') { s.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'", 'referrer-policy': 'no-referrer' }); return s.end(fs.readFileSync(path.join(DIR, 'ui-chat.html'))) }
     // PWA(12-02): 설치 정보와 서비스 워커. 방 주인 열쇠(?k=)가 맞을 때만 시작 주소에 열쇠를 넣는다(아이폰 홈 화면 앱은 Safari와 저장 공간이 따로라 열쇠를 다시 받아야 함)
-    if (q.method === 'GET' && u.pathname === '/manifest.webmanifest') { const k = u.searchParams.get('k') || ''; const ok = same(k, KEYS.owner.token) && !isKeyExpired(refreshKeyMeta(HOME, KEYS.owner), KEYS.owner.token); s.writeHead(200, { 'content-type': 'application/manifest+json; charset=utf-8', 'cache-control': 'no-store' }); return s.end(JSON.stringify({ name: 'AIGIT', short_name: 'AIGIT', id: '/', start_url: ok ? `/?k=${KEYS.owner.token}` : '/', scope: '/', display: 'standalone', background_color: '#0a0a0a', theme_color: '#0a0a0a', icons: [{ src: '/assets/appiconsm.png', sizes: '192x192', type: 'image/png', purpose: 'any' }, { src: '/assets/appicon.png', sizes: '512x512', type: 'image/png', purpose: 'any' }, { src: '/assets/appicon.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }] })) }
+    // N7 판정(P2): start_url의 ?k=는 홈 화면 앱이 저장소를 새로 받으려고 일부러 넣는 값이다. 정석은 일회용 교환 코드(?x=)지만 ui-chat.html(manifest 링크·QR 화면)과
+    // 서버 교환 API·만료 저장소를 함께 바꿔야 해서 이번 범위(server·bridge·trash·tailscale) 밖이다 → 후속 과제. 이번에는 최소 완화:
+    //  (1) manifest 응답에 no-store·no-referrer·noindex를 붙여 캐시·Referer·검색 노출을 막고, 열쇠가 틀리면 start_url에 아무것도 싣지 않는다(테스트로 고정).
+    //  (2) 설치 후 제거 경로: 홈 화면 앱을 지우고 `hub rotate`로 방 주인 열쇠를 회전하면 저장된 start_url의 옛 열쇠는 즉시 무효가 된다.
+    //  (3) QR 링크(?k=)는 화면이 열자마자 주소창에서 지운다(ui-chat.html 초기화 코드).
+    if (q.method === 'GET' && u.pathname === '/manifest.webmanifest') { const k = u.searchParams.get('k') || ''; const ok = same(k, KEYS.owner.token) && !isKeyExpired(refreshKeyMeta(HOME, KEYS.owner), KEYS.owner.token); s.writeHead(200, { 'content-type': 'application/manifest+json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex, nofollow' }); return s.end(JSON.stringify({ name: 'AIGIT', short_name: 'AIGIT', id: '/', start_url: ok ? `/?k=${KEYS.owner.token}` : '/', scope: '/', display: 'standalone', background_color: '#0a0a0a', theme_color: '#0a0a0a', icons: [{ src: '/assets/appiconsm.png', sizes: '192x192', type: 'image/png', purpose: 'any' }, { src: '/assets/appicon.png', sizes: '512x512', type: 'image/png', purpose: 'any' }, { src: '/assets/appicon.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }] })) }
     if (q.method === 'GET' && u.pathname === '/sw.js') { s.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'service-worker-allowed': '/' }); return s.end(fs.readFileSync(path.join(DIR, 'sw.js'))) }
     if (q.method === 'GET' && seg[0] === 'assets' && /^[a-z]+\.(png|svg)$/.test(seg[1] || '') && fs.existsSync(path.join(DIR, 'assets', seg[1]))) { s.writeHead(200, { 'content-type': seg[1].endsWith('.svg') ? 'image/svg+xml' : 'image/png', 'cache-control': 'max-age=86400' }); return s.end(fs.readFileSync(path.join(DIR, 'assets', seg[1]))) } // 하네스 아이콘(공개 그림)
     if (seg[0] !== 'api') throw bad('없는 주소', 404)
@@ -349,7 +405,7 @@ http.createServer(async (q, s) => {
     if (matchedSpectator && isKeyExpired(refreshKeyMeta(HOME, KEYS.spectator), KEYS.spectator.token)) throw Object.assign(bad('권한 없음: 관전자 열쇠가 만료되었습니다 (hub rotate로 회전 필요)', 403), { code: 'key_expired' })
     const isOwner = matchedOwner, isPlugin = matchedPlugin, isSpectator = matchedSpectator
     let body = {}
-    if (q.method === 'POST') { const bs = []; let n = 0; for await (const d of q) { bs.push(d); n += d.length; if (n > 200000) throw bad('글이 너무 깁니다', 413) } const b = Buffer.concat(bs).toString('utf8'); try { body = JSON.parse(b || '{}') } catch { throw bad('잘못된 요청') } }
+    if (q.method === 'POST') { const b = (await readBody(q, s, 200000)).toString('utf8'); try { body = JSON.parse(b || '{}') } catch { throw bad('잘못된 요청') } }
     if (seg[1] === 'peers' && (isOwner || isPlugin)) return send({ machines: u.searchParams.get('v') === '2' ? await peerList() : await withPickle() })
     if ((seg[1] === MUSE || seg[1] === PICKLE) && seg[2] === 'profile' && isOwner && q.method === 'POST') {
       const pr = profiles(), cur = pr[seg[1]] || {}, name = String(body.name || '').trim().slice(0, 40) || cur.name
@@ -502,7 +558,7 @@ http.createServer(async (q, s) => {
     if (q.method === 'POST' && isOwner && act === 'fix') { // 피클 다리: 이미 올린 피클 글의 그림 경로(downloads/…)를 받은 그림(media:)으로 바꿈. 피클 글만
       const m = r.messages.find((x) => x.n === body.n); const who = m && r.people.find((p) => p.id === m.by || p.name === m.from)
       if (!m || !who || !PROGRAMS.has(who.machine) || m.kind !== 'talk') throw bad('피클·뮤즈 글이 아닙니다', 400)
-      m.text = String(body.text || m.text).slice(0, 20000); save(r); bump(r); return send({ ok: true }) }
+      m.text = guardText(String(body.text || m.text).slice(0, 20000), 'fix').text; save(r); bump(r); return send({ ok: true }) }
     if (q.method === 'POST' && (isOwner || isPlugin) && act === 'add') { // 이미 연 대화에 참가자 더하기(12-01). who = [{machine, key}], 새 대화 열기와 같은 확인
       if (!R.isChat(r)) throw bad('대화방에서만 더할 수 있습니다')
       const want = Array.isArray(body.who) ? body.who : []
@@ -543,6 +599,7 @@ http.createServer(async (q, s) => {
     }
     if (q.method === 'POST' && isOwner && ['tell', 'end', 'reinvite'].includes(act)) { if (act === 'tell') {
         let text = body.text || '', ctx = null
+        { const kinds = scanSecrets(text); if (kinds.length) throw Object.assign(bad(`비밀값(${kinds.join(', ')})이 들어 있어 올리지 않았습니다. 값을 빼고 다시 보내 주세요`, 400), { code: 'secret_detected' }) }
         if (body.press && Number.isInteger(body.press.n) && Number.isInteger(body.press.i)) {   // 단추를 눌러 보냄: 그 글의 단추 말을 그대로, 피클 글이면 피클 앱과 같은 context를 붙임
           const m = r.messages.find((x) => x.n === body.press.n), ps = m ? promptsOf(m.text) : []
           if (!m || m.chosen != null || !ps[body.press.i]) throw bad('누를 수 없는 단추입니다')
@@ -564,24 +621,33 @@ http.createServer(async (q, s) => {
       save(r); bump(r); return send({ ok: true })
     }
     if (!p) throw bad('권한 없음', 403)
-    if (q.method === 'POST' && p && p.machine === 'tool' && act === 'post') { R.chatPost(r, p, body.text || ''); save(r); bump(r); return send({ ok: true, n: r.messages.length }) } // 플러그인 참가자: 차례 없이 말함
+    if (q.method === 'POST' && p && p.machine === 'tool' && act === 'post') { const g = guardText(body.text || '', 'post'); R.chatPost(r, p, g.text); save(r); bump(r); return send({ ok: true, n: r.messages.length, ...(g.kinds.length ? { redacted: g.kinds } : {}) }) } // 플러그인 참가자: 차례 없이 말함
     if (q.method === 'POST' && PROGRAMS.has(p.machine) && act === 'card') { upsertCard(r, body); save(r); bump(r); return send({ ok: true }) } // 차례와 상관없이 올림
-    if (q.method === 'POST' && PROGRAMS.has(p.machine) && act === 'aside') { if (r.status === 'done') throw bad('끝난 회의입니다'); if (p.state === 'left') throw bad('방에서 나간 참가자입니다', 403); R.post(r, p.name, body.text || '', 'talk', p.id); keepSrc(r, body.src); save(r); bump(r); return send({ ok: true }) }
+    if (q.method === 'POST' && PROGRAMS.has(p.machine) && act === 'aside') { if (r.status === 'done') throw bad('끝난 회의입니다'); if (p.state === 'left') throw bad('방에서 나간 참가자입니다', 403); const rq = body.req == null ? '' : String(body.req).slice(0, 100)   // 청크 재전송 중복 방지(N3): 같은 req는 한 번만 올린다
+      if (rq && (p.asideReqs || []).includes(rq)) return send({ ok: true, dup: true })
+      const g = guardText(body.text || '', 'aside'); R.post(r, p.name, g.text, 'talk', p.id); keepSrc(r, body.src)
+      if (rq) p.asideReqs = [...(p.asideReqs || []), rq].slice(-ASIDE_REQ_KEEP)
+      save(r); bump(r); return send({ ok: true, ...(g.kinds.length ? { redacted: g.kinds } : {}) }) }
     if (q.method === 'POST' && PROGRAMS.has(p.machine) && act === 'choose') {   // 휴대폰 앱에서 단추를 누름: 그 말을 가진 가장 최근 글의 단추를 눌린 것으로
       const want = String(body.prompt || ''); const m = [...r.messages].reverse().find((x) => x.by === p.id && x.chosen == null && promptsOf(x.text).includes(want))
       if (!m) return send({ ok: false }); m.chosen = promptsOf(m.text).indexOf(want); save(r); bump(r); return send({ ok: true, n: m.n }) } // 카드에 답한 뒤 피클이 한 말
     if (q.method === 'POST' && ['say', 'pass', 'leave'].includes(act)) {
       if (body.req && body.req === p.lastReq) return send({ ok: true }) // 응답이 사라져 다시 온 같은 요청
-      act === 'say' ? R.chatSay(r, p, body.text || '') : act === 'pass' ? R.chatPass(r, p) : R.chatLeave(r, p)
+      const g = act === 'say' ? guardText(body.text || '', 'say') : { text: '', kinds: [] }
+      act === 'say' ? R.chatSay(r, p, g.text) : act === 'pass' ? R.chatPass(r, p) : R.chatLeave(r, p)
       if (act === 'say' && PROGRAMS.has(p.machine)) keepSrc(r, body.src)
-      p.lastReq = body.req; save(r); bump(r); return send({ ok: true })
+      p.lastReq = body.req; save(r); bump(r); return send({ ok: true, ...(g.kinds.length ? { redacted: g.kinds } : {}) })
     }
     if (q.method === 'GET' && act === 'wait') {
-      p.waitAt = Date.now(); R.chatJoin(r, p); save(r); bump(r)
+      p.waitAt = Date.now()   // waitSig 비교에서만 제외하는 값이다. 다른 이유로 save()가 일어나면
+      // serializeRoom이 사람 필드를 그대로 펼쳐 방 파일에도 함께 기록된다(메모리 전용이 아니다).
+      const sig0 = waitSig(r, p); R.chatJoin(r, p)
+      let dirty = waitSig(r, p) !== sig0   // 실제로 상태가 바뀐 경우에만 저장(데모#7): 입장·차례 수령·종료 확인
+      if (dirty) { save(r); dirty = false; bump(r) }
       let done = false
-      const w = { r, p, check() { if (done) return; const x = R.chatWaitFor(r, p); if (x.state !== 'wait') end(x) } }
-      const end = (x) => { done = true; waiters.delete(w); clearTimeout(t); save(r); send(x) }
-      const t = setTimeout(() => end({ state: 'wait' }), 25000); s.on('close', () => { if (!done) { done = true; waiters.delete(w); clearTimeout(t) } })
+      const w = { r, p, check() { if (done) return; const s1 = waitSig(r, p); const x = R.chatWaitFor(r, p); if (waitSig(r, p) !== s1) dirty = true; if (x.state !== 'wait') end(x) } }
+      const end = (x) => { done = true; waiters.delete(w); clearTimeout(t); if (dirty) save(r); send(x) }
+      const t = setTimeout(() => end({ state: 'wait' }), WAIT_MS); s.on('close', () => { if (!done) { done = true; waiters.delete(w); clearTimeout(t) } })
       waiters.add(w); return w.check()
     }
     throw bad('없는 동작', 404)

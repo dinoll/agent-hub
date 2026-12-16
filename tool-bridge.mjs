@@ -406,12 +406,32 @@ async function postFormattedOutput({
   onLog = log,
   roomId = 'unknown',
 }) {
+  const runId = crypto.randomUUID()   // 이 실행 안에서 청크마다 고정 req id(`runId:i`): 재시도·재전송이 같은 id를 쓰므로 서버가 중복을 걸러낸다
   const f = formatFn(rawText)
   if (f.artifactPath) onLog('아티팩트 저장', roomId, f.artifactPath, `${String(rawText ?? '').length}자`)
   else if (f.fallbackPath) onLog('임시 아티팩트 저장', roomId, f.fallbackPath, `${String(rawText ?? '').length}자`)
-  await postFn(firstAct, f.text, firstExtra)
-  let sentCount = 1
+  // 첫 청크도 이후 청크와 같은 재시도 루프를 탄다(비평 #9 ②-1): 첫 전송이 네트워크 오류로
+  // 실패하면 답 전체가 유실되므로, 청크 1..n과 동일하게 최대 chunkRetries회 재시도한다.
+  // say는 lastReq, aside는 asideReqs로 멱등성이 있어 재시도가 안전하다.
   const failedChunks = []
+  let firstErr = null
+  for (let attempt = 0; attempt <= chunkRetries; attempt++) {
+    try {
+      await postFn(firstAct, f.text, firstExtra, `${runId}:0`)
+      firstErr = null
+      break
+    } catch (e) {
+      firstErr = e
+      if (PERMANENT_POST_ERR_RE.test(String(e?.message || '')) || attempt >= chunkRetries) break
+      await sleep(retryDelayMs * (attempt + 1))
+    }
+  }
+  if (firstErr) {
+    failedChunks.push({ index: 1, total: Array.isArray(f.chunks) ? f.chunks.length : 1, error: String(firstErr?.message || firstErr) })
+    onLog('첫 청크 전송 실패', roomId, `1/${Array.isArray(f.chunks) ? f.chunks.length : 1}`, String(firstErr?.message || firstErr))
+    throw firstErr
+  }
+  let sentCount = 1
   if (!f.artifactPath && !f.fallbackPath && Array.isArray(f.chunks) && f.chunks.length > 1) {
     for (let i = 1; i < f.chunks.length; i++) {
       const chunk = f.chunks[i]
@@ -419,7 +439,7 @@ async function postFormattedOutput({
       let lastErr = null
       for (let attempt = 0; attempt <= chunkRetries; attempt++) {
         try {
-          await postFn('aside', chunk)
+          await postFn('aside', chunk, undefined, `${runId}:${i}`)
           sent = true
           sentCount++
           break
@@ -445,7 +465,7 @@ async function seat(s) {
   const tok = s.code.split('.').slice(2).join('.'), base = `/api/rooms/${s.room}`
   const def = Object.values(TOOLS).find((t) => t.label === s.name) || TOOLS[s.tool]; const tid = def ? Object.keys(TOOLS).find((k) => TOOLS[k] === def) : null
   log('자리 맡음', s.room, s.name, tid || '?')
-  const postRaw = (act, text) => api('POST', `${base}/${act}`, { token: tok, body: text != null ? { text, req: crypto.randomUUID() } : { req: crypto.randomUUID() } })
+  const postRaw = (act, text, req = crypto.randomUUID()) => api('POST', `${base}/${act}`, { token: tok, body: text != null ? { text, req } : { req } })
   const post = (act, text) => postRaw(act, text).catch((e) => log('올리기 실패', s.room, e.message))
   const postFormatted = (act, rawText) => postFormattedOutput({
     rawText,
@@ -453,7 +473,7 @@ async function seat(s) {
     roomId: s.room,
     onLog: log,
     formatFn: (t) => formatToolOutput(t, { home: HOME, roomId: s.room, tool: tid || s.tool || s.name }),
-    postFn: (a, t) => postRaw(a, t),
+    postFn: (a, t, _extra, req) => postRaw(a, t, req),
   }).catch((e) => log('올리기 실패', s.room, e.message))
   for (let fails = 0; ;) {
     let x

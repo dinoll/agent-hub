@@ -1,8 +1,10 @@
 // 실제 서버를 임시 폴더·다른 포트에 띄워 끊김·재시작·권한을 본다(가짜 ssh, 실제 세션에 보내지 않음)
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import { spawn } from 'node:child_process'
-const D = path.resolve(import.meta.dirname, '..'), H = fs.mkdtempSync(path.join(os.tmpdir(), 'agenttalk-t-')), PORT = 48990
+import fs from 'node:fs'; import net from 'node:net'; import os from 'node:os'; import path from 'node:path'; import { spawn } from 'node:child_process'
+// 고정 포트(48990)는 다른 테스트의 freePort() 범위와 병렬 실행 시 충돌했다 → 다른 테스트와 같은 패턴(포트 0 바인딩 후 반납)으로 받는다.
+const freePort = () => new Promise((resolve, reject) => { const srv = net.createServer(); srv.unref(); srv.on('error', reject); srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)) }) })
+const D = path.resolve(import.meta.dirname, '..'), H = fs.mkdtempSync(path.join(os.tmpdir(), 'agenttalk-t-')), PORT = await freePort()
 const bin = path.join(H, 'bin'); fs.mkdirSync(bin); fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/sh\necho "$*" >> ${H}/ssh.log\ncase "$*" in *-N*) exec sleep 60;; *hello*) echo '{"app":"agenttalk"}';; *python3*) echo '[{"sessionId":"r","name":"원격 - x","status":"idle","bridgeSessionId":"s1"}]';; *) cat >/dev/null;; esac\n`, { mode: 0o755 })
 fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\ncat >/dev/null; echo '[{"sessionId":"a","name":"가 - x","status":"idle"},{"sessionId":"b","name":"나 - x","status":"idle"}]'\n`, { mode: 0o755 })
 let c; const up = async () => { c = spawn('node', [path.join(D, 'server.mjs')], { env: { ...process.env, PATH: bin + ':' + process.env.PATH, AGENTTALK_HOME: H, AGENTTALK_NO_OFFICE: '1', AGENTTALK_NO_AUTOUPDATE: '1', AGENTTALK_LOCAL_PEERS: 'python', AGENTTALK_PORT: PORT }, stdio: 'ignore' }); for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PORT}/api/hello`); return } catch { await new Promise((k) => setTimeout(k, 100)) } } }
@@ -37,6 +39,6 @@ test('전체', { timeout: 90000 }, async () => {
   await api(`rooms/${m.id}/delete`, {}); assert.equal((await w).j.state, 'done') // 기다리던 참가자는 돌려보낸다
   assert.ok(!(await api('rooms')).j.rooms.some((x) => x.id === m.id)); assert.ok(!fs.existsSync(path.join(H, 'rooms', m.id + '.json')))
   assert.equal((await api(`rooms/${m.id}/say`, { text: 'x' }, T[0])).s, 404)
-  if (false) assert.ok((await api(`rooms/${m.id}/tell`, { text: 'x' }, T[0])).s >= 400)
+  assert.ok((await api(`rooms/${m.id}/tell`, { text: 'x' }, T[0])).s >= 400)   // 참가자 열쇠로는 tell 못 한다(방이 지워진 뒤이므로 404)
 })
 test.after(async () => { c.kill(); await nap(300); fs.rmSync(H, { recursive: true, force: true }) })

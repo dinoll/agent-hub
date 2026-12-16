@@ -4,7 +4,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { atomicWrite0600, decryptMaybeLegacy, encryptSecret, ensureVaultKey, seatCodeAad } from './keys.mjs'
+import { atomicWrite0600, decryptMaybeLegacy, encryptSecret, ensureVaultKey, readEncryptedSeats, seatCodeAad } from './keys.mjs'
 
 const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4))
 const sleepSync = (ms) => { if (ms > 0) Atomics.wait(SLEEP_ARR, 0, 0, Math.ceil(ms)) }
@@ -20,6 +20,24 @@ const REAP_LIVE_MS = 15_000
 
 export const seatsLockPath = (home) => path.join(home, 'plugin-seats.lock')
 export const rotateLockPath = (home) => path.join(home, 'rotate.lock')
+export const rotateEpochPath = (home) => path.join(home, 'rotate.epoch')
+
+/** 회전 세대(epoch)를 읽는다. 없으면 0. (N2: stale keepSeat가 회전 후 새 좌석 코드를 덮어쓰지 않게 비교용) */
+export function readRotationEpoch(home) {
+  try {
+    const n = Number(fs.readFileSync(rotateEpochPath(home), 'utf8').trim())
+    return Number.isSafeInteger(n) && n >= 0 ? n : 0
+  } catch {
+    return 0
+  }
+}
+
+/** 회전 세대(epoch)를 1 증가시켜 원자적으로 기록한다. 반드시 seatsLock 안에서 호출한다. */
+export function bumpRotationEpoch(home) {
+  const next = readRotationEpoch(home) + 1
+  atomicWrite0600(rotateEpochPath(home), `${next}\n`)
+  return next
+}
 
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return false
@@ -269,6 +287,12 @@ export function pruneUndecryptableSeats(home, filePath, { dryRun = false, lockOp
 
 /** 락을 이미 쥔 상태에서 좌석 하나를 넣거나(code) 뺀다(code 없음) — keepSeat·keepSeatAsync 공용 본체. */
 function applySeat(home, file, room, name, code, opts = {}) {
+  if (code && opts.expectedEpoch !== undefined) {
+    const currentEpoch = readRotationEpoch(home)
+    if (currentEpoch !== opts.expectedEpoch) {
+      return { skippedStale: true, currentEpoch }
+    }
+  }
   const res = readSeatsPreservingRaw(home, file)
   if (res.corrupt) {
     if (opts.failOnCorrupt) {
@@ -306,6 +330,7 @@ function applySeat(home, file, room, name, code, opts = {}) {
     }
   }
   writeSeatsPreservingRaw(home, file, s, undecryptable, null, rawEntries)
+  return { skippedStale: false }
 }
 
 /** 좌석 하나를 넣거나(code) 뺀다(code 없음). 읽기-수정-쓰기를 락 안에서 한다 — mcp.mjs keep()의 본체. */
@@ -316,5 +341,35 @@ export function keepSeat(home, file, room, name, code, opts) {
 /** keepSeat의 비동기판(P1-5): 락 대기 중에도 이벤트 루프가 돈다(mcp.mjs keep()용). */
 export async function keepSeatAsync(home, file, room, name, code, opts) {
   const release = await acquireLockAsync(seatsLockPath(home), opts)
-  try { applySeat(home, file, room, name, code, opts) } finally { release() }
+  try { return applySeat(home, file, room, name, code, opts) } finally { release() }
+}
+
+/**
+ * N2 복구 경로(P2 비평 P1): expectedEpoch으로 keep을 시도하고, 대기 중 회전이 끼어들어
+ * stale skip되면 다음 순서로 좌석을 보존한다.
+ *   1. 디스크 좌석 재조회 — 회전이 참가자를 보고 새 코드를 써줬으면 그 코드를 쓴다.
+ *   2. 없으면 fresh epoch으로 1회 재시도한다.
+ *   3. 그래도 skip이면 디스크를 다시 확인한 뒤, 없으면 s.code로 epoch 조건 없이 keep한다
+ *      (회전이 참가자를 놓쳐 좌석 항목 자체가 없는 경우).
+ * 1번을 재시도보다 먼저 두는 이유: fresh-epoch 재시도가 회전이 써준 새 코드를
+ * 회전 전 s.code로 덮어써 버리는 것을 막기 위해서다.
+ * `_beforeRetry`는 테스트 전용 훅(재시도 직전에 epoch을 한 번 더 올리는 경합 재현용).
+ * 반환: { code, skippedStale: false, recoveredFromDisk?, recoveredByRetry?, recoveredByRewrite? }
+ */
+export async function keepSeatWithRecovery(home, file, room, name, code, opts = {}) {
+  const first = await keepSeatAsync(home, file, room, name, code, {
+    ...opts,
+    expectedEpoch: opts.expectedEpoch ?? readRotationEpoch(home),
+  })
+  if (!first?.skippedStale) return { code, skippedStale: false }
+  const onDisk = readEncryptedSeats(home, file)?.[room]?.[name]
+  if (onDisk) return { code: onDisk, skippedStale: false, recoveredFromDisk: true }
+  const freshEpoch = readRotationEpoch(home)
+  opts._beforeRetry?.()
+  const retry = await keepSeatAsync(home, file, room, name, code, { ...opts, expectedEpoch: freshEpoch })
+  if (!retry?.skippedStale) return { code, skippedStale: false, recoveredByRetry: true }
+  const onDiskAgain = readEncryptedSeats(home, file)?.[room]?.[name]
+  if (onDiskAgain) return { code: onDiskAgain, skippedStale: false, recoveredFromDisk: true }
+  await keepSeatAsync(home, file, room, name, code, { ...opts, expectedEpoch: undefined })
+  return { code, skippedStale: false, recoveredByRewrite: true }
 }

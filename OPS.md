@@ -74,7 +74,7 @@ Operational procedures for the `agent-hub` fork:
    /home/hatch/workspace/tools/agent-hub/hub rotate
    ```
    Optional flags:
-   - `--reload` — hot-reload keys and room participant tokens via `SIGHUP` without restarting the server PID.
+   - `--reload` — hot-reload keys and room participant tokens via `SIGHUP` without restarting the server PID. 주의: 서버가 살아있는 채로 키를 갈아끼우므로 확인~기록 사이 수 ms 잔여 창이 있어 그 사이 요청은 옛 키로 처리될 수 있습니다. 완전한 차단을 원하면 기본 `restart` 모드를 쓰세요.
    - `--only owner,spectator` — rotate only selected server key(s).
    - `--seats-only` — reissue participant tokens and rebuild/sync `plugin-seats-*.json` without changing server keys (seat recovery).
    - `--ttl-days <N>` — custom expiry TTL in days (default `90`).

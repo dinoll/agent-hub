@@ -11,7 +11,7 @@ import { settings } from './settings.mjs'
 import { fileURLToPath } from 'node:url'
 import { version } from './app.mjs'
 import { readEncryptedSeats } from './keys.mjs'
-import { keepSeatAsync } from './seat-lock.mjs'
+import { keepSeatAsync, keepSeatWithRecovery, readRotationEpoch } from './seat-lock.mjs'
 const OWNER_TAG = settings().owner ? `방 주인(${settings().owner})` : '방 주인'
 
 const HOME = process.env.AGENTTALK_HOME || path.join(os.homedir(), '.agenttalk')
@@ -67,7 +67,7 @@ async function api(method, p, body, token) {
 // 위협 모델(keys.mjs 참조): 평문 파일·백업 유출의 casual read는 막되, 같은 HOME의 vault.key에 접근 가능한 root 탈취는 막지 않는다.
 const seats = () => readEncryptedSeats(HOME, seatFile())
 // 좌석 파일 읽기-수정-쓰기는 배타적 락 안에서(병렬 세션 join/say·leave가 서로 덮어쓰지 않게, P0-5). 호출부는 그대로.
-const keep = (room, name, code) => keepSeatAsync(HOME, seatFile(), room, name, code)   // 비동기 락: 대기 중에도 stdio 이벤트 루프가 안 막힌다(P1-5)
+const keep = (room, name, code, opts) => keepSeatAsync(HOME, seatFile(), room, name, code, opts)   // 비동기 락: 대기 중에도 stdio 이벤트 루프가 안 막힌다(P1-5)
 const tokenOf = (code) => code.split('.').slice(2).join('.')
 const short = (n) => String(n || '').split(' - ')[0]
 const roomName = (r) => r.title || (r.kind === 'chat' ? r.people.filter((p) => p.state !== 'left').map((p) => short(p.name)).join(', ') : r.topic)
@@ -78,9 +78,13 @@ async function seat(room, as) {
   const me = meAs(as)
   const code = seats()[room]?.[me.name]
   if (code) { const v = await api('GET', `rooms/${room}`); const p = v.people.find((x) => x.name === me.name && x.machine === 'tool'); if (p && p.state !== 'left') return { code, me } }
+  const epochBefore = readRotationEpoch(HOME)
   const r = await api('POST', `rooms/${room}/add`, { who: [{ machine: 'tool', name: me.name, harness: me.harness }] })
   const s = (r.self || []).find((x) => x.name === me.name); if (!s) throw new Error('방에 들어가지 못했습니다')
-  await keep(room, me.name, s.code); return { code: s.code, me }
+  // P1(N2 복구): 대기 중 회전이 끼어들어 stale skip돼도 fresh epoch 재시도·디스크 재조회·
+  // 무조건 keep으로 좌석을 보존한다 — 회전이 참가자를 놓쳐 좌석 항목이 없어도 다음 seat()가 지속 실패하지 않는다.
+  const recovered = await keepSeatWithRecovery(HOME, seatFile(), room, me.name, s.code, { expectedEpoch: epochBefore })
+  return { code: recovered.code, me }
 }
 function pickRoom(rooms, q) {
   if (!q) return null
@@ -127,8 +131,9 @@ async function call(name, a = {}) {
       picked.push({ machine: loose[0].machine, key: loose[0].key })
     }
     const me = meAs(a.as)
+    const epochBefore = readRotationEpoch(HOME)
     const r = await api('POST', 'rooms', { kind: 'chat', title: a.title || undefined, who: [...picked, { machine: 'tool', name: me.name, harness: me.harness }] })
-    const s = (r.self || []).find((x) => x.name === me.name); if (s) await keep(r.id, me.name, s.code)
+    const s = (r.self || []).find((x) => x.name === me.name); if (s) await keepSeatWithRecovery(HOME, seatFile(), r.id, me.name, s.code, { expectedEpoch: epochBefore })
     let n = 0
     if (a.message && s) { await sleep(1500); n = (await api('POST', `rooms/${r.id}/post`, { text: a.message }, tokenOf(s.code))).n }
     return `방을 열었습니다: ${r.id} ${a.title || roomName(r)}\n참가자: ${r.people.map((p) => p.name).join(', ')}${a.message ? `\n첫 글 #${n} 올림. 답은 aigit_read(room="${r.id}", after=${n}, wait_seconds=50)으로 받으세요.` : ''}`

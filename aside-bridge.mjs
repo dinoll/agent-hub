@@ -143,12 +143,14 @@ async function seat(s) {
             rawText: out,
             roomId: s.room,
             firstAct: 'aside',
-            postFn: (act, text) => api('POST', `${base}/${act}`, { token: tok, body: { text } }),
+            postFn: (act, text, _extra, req) => api('POST', `${base}/${act}`, { token: tok, body: { text, req } }),
           })
           log('늦은 답 올림', s.room, `${out.length}자`)
         }, (e) => {
           const f = formatOutput(`(어사이드에 묻지 못했습니다: ${e.message})`, s.room)
-          return api('POST', `${base}/aside`, { token: tok, body: { text: f.text } }).catch(() => {})
+          // 늦은 답 실패 알림도 N3와 같은 req를 달아 보낸다(단발·재시도 없음이지만,
+          // req가 없으면 서버가 중복을 걸러낼 수 없어 같은 알림이 두 번 오를 수 있다).
+          return api('POST', `${base}/aside`, { token: tok, body: { text: f.text, req: crypto.randomUUID() } }).catch(() => {})
         }).catch((e) => log('늦은 답 올리기 실패', e.message))
         log('차례 처리', s.room, '일하는 중으로 넘김'); continue
       }
@@ -160,7 +162,7 @@ async function seat(s) {
           rawText: out,
           roomId: s.room,
           firstAct: 'say',
-          postFn: (act, text) => api('POST', `${base}/${act}`, { token: tok, body: act === 'say' ? { text, req: crypto.randomUUID() } : { text } }),
+          postFn: (act, text, _extra, req) => api('POST', `${base}/${act}`, { token: tok, body: { text, req } }),   // 청크마다 고정 req(N3): 재시도해도 서버가 중복을 걸러낸다
         })
       }
       log('차례 처리', s.room, t.e ? '실패 ' + t.e.message : `말함 ${out.length}자`)

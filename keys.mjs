@@ -57,12 +57,49 @@ export function vaultKeyLockPath(home) {
   return path.join(home, 'vault.key.lock')
 }
 
+function fsyncDir(dirPath) {
+  let dirFd = -1
+  try {
+    dirFd = fs.openSync(dirPath, fs.constants.O_RDONLY)
+    fs.fsyncSync(dirFd)
+  } catch (e) {
+    // Some filesystems/platforms (e.g. tmpfs/overlay/Windows) reject directory fsync.
+    if (!['EINVAL', 'EPERM', 'EBADF', 'EISDIR', 'ENOSYS', 'EROFS'].includes(e?.code)) throw e
+  } finally {
+    if (dirFd >= 0) {
+      try { fs.closeSync(dirFd) } catch {}
+    }
+  }
+}
+
 export function atomicWrite0600(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 })
+  const dir = path.dirname(filePath)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-  fs.writeFileSync(tmp, content, { mode: 0o600 })
-  fs.chmodSync(tmp, 0o600)
-  fs.renameSync(tmp, filePath)
+  let fd = -1
+  try {
+    fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+    fs.fchmodSync(fd, 0o600)
+    fs.writeFileSync(fd, content)
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = -1
+    fs.renameSync(tmp, filePath)
+  } catch (err) {
+    if (fd >= 0) {
+      try { fs.closeSync(fd) } catch {}
+    }
+    try { fs.rmSync(tmp, { force: true }) } catch {}
+    throw err
+  }
+  // rename 이후 부모 디렉터리 fsync 실패는 경고로 격하한다(R3+R1 경계): 파일은 이미
+  // 새 내용으로 반영된 뒤라, 여기서 실패로 처리하면 호출부가 "아직 안 씀"으로 보고
+  // vault.key를 옛 키로 복원해 새 암호문 방 파일과 어긋나게 된다.
+  try {
+    fsyncDir(dir)
+  } catch (e) {
+    console.error(`[keys] 경고: 부모 디렉터리 fsync 실패(${dir}): ${e?.message || e} — 파일은 이미 기록됐습니다.`)
+  }
 }
 
 export function makeMeta(kind, token, { now = Date.now(), ttlDays = defaultTtlDays() } = {}) {
@@ -362,6 +399,78 @@ export function ensureVaultKey(home, opts = {}) {
   }, opts.lockOpts)
 }
 
+const VAULT_BACKUP_RE = /^vault\.key\.(?:empty\.)?(\d+)\.\d+\.[0-9a-f]+\.bak$/
+const CORRUPT_SEAT_BACKUP_RE = /^plugin-seats-([a-z0-9_-]+)\.json\.corrupt\.(\d+)\.\d+\.[0-9a-f]+$/
+
+export function pruneVaultBackups(home, { maxKeep = 5, maxAgeMs = 30 * 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
+  let entries
+  try {
+    entries = fs.readdirSync(home)
+  } catch {
+    return 0
+  }
+  const backups = []
+  for (const name of entries) {
+    const m = VAULT_BACKUP_RE.exec(name)
+    if (!m) continue
+    const ts = Number(m[1])
+    backups.push({ name, path: path.join(home, name), ts: Number.isFinite(ts) ? ts : 0 })
+  }
+  // Sort newest first
+  backups.sort((a, b) => b.ts - a.ts || b.name.localeCompare(a.name))
+  let removed = 0
+  for (let i = 0; i < backups.length; i++) {
+    const b = backups[i]
+    const tooMany = maxKeep >= 0 && i >= maxKeep
+    const tooOld = maxAgeMs >= 0 && b.ts > 0 && now - b.ts > maxAgeMs
+    if (tooMany || tooOld) {
+      try {
+        fs.rmSync(b.path, { force: true })
+        removed++
+      } catch {}
+    }
+  }
+  return removed
+}
+
+/**
+ * `.corrupt.*` 좌석 백업을 하니스별로 보관 개수·보관 기한으로 정리한다(P3).
+ * vault.key 백업과 같은 기본값(5개·30일)을 쓴다 — 정리하지 않는 정책이 아니라 같은 기준으로 정리한다.
+ */
+export function pruneCorruptSeatBackups(home, { maxKeep = 5, maxAgeMs = 30 * 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
+  let entries
+  try {
+    entries = fs.readdirSync(home)
+  } catch {
+    return 0
+  }
+  const byHarness = new Map()
+  for (const name of entries) {
+    const m = CORRUPT_SEAT_BACKUP_RE.exec(name)
+    if (!m) continue
+    const ts = Number(m[2])
+    const list = byHarness.get(m[1]) ?? []
+    list.push({ name, path: path.join(home, name), ts: Number.isFinite(ts) ? ts : 0 })
+    byHarness.set(m[1], list)
+  }
+  let removed = 0
+  for (const list of byHarness.values()) {
+    list.sort((a, b) => b.ts - a.ts || b.name.localeCompare(a.name))
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]
+      const tooMany = maxKeep >= 0 && i >= maxKeep
+      const tooOld = maxAgeMs >= 0 && b.ts > 0 && now - b.ts > maxAgeMs
+      if (tooMany || tooOld) {
+        try {
+          fs.rmSync(b.path, { force: true })
+          removed++
+        } catch {}
+      }
+    }
+  }
+  return removed
+}
+
 export function rotateVaultKey(home, opts = {}) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
   const vf = vaultKeyPath(home)
@@ -369,24 +478,49 @@ export function rotateVaultKey(home, opts = {}) {
     const hex = crypto.randomBytes(32).toString('hex')
     const tmp = `${vf}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
     let backupPath = null
+    let oldKey = null
+    let fd = -1
     try {
-      fs.writeFileSync(tmp, hex, { mode: 0o600 })
-      fs.chmodSync(tmp, 0o600)
+      fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+      fs.fchmodSync(fd, 0o600)
+      fs.writeFileSync(fd, hex)
+      fs.fsyncSync(fd)
+      fs.closeSync(fd)
+      fd = -1
       if (fs.existsSync(vf)) {
         const oldBuf = fs.readFileSync(vf)
-        backupPath = path.join(
+        const oldTrimmed = oldBuf.toString('utf8').trim()
+        if (VAULT_HEX_RE.test(oldTrimmed)) oldKey = Buffer.from(oldTrimmed, 'hex')
+        const candidate = path.join(
           home,
           `vault.key.${Date.now()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.bak`,
         )
-        atomicWrite0600(backupPath, oldBuf)
+        atomicWrite0600(candidate, oldBuf)
+        // 백업 쓰기 성공 후에만 backupPath를 부착한다(P4): 쓰기 자체가 실패했는데
+        // 경로를 달면 호출부가 존재하지 않는 백업을 가리키게 된다.
+        backupPath = candidate
       }
+      opts._beforeRename?.({ tmp, vf, backupPath })
       fs.renameSync(tmp, vf)
+      // rename 이후 fsyncDir 실패는 경고로 격하한다(P5): 새 vault.key는 이미 디스크에
+      // 반영됐고, 실패로 보고하면 방·좌석이 옛 키 암호문인 채 "회전 실패"가 되어 수동 복원이 필요해진다.
+      try {
+        fsyncDir(home)
+      } catch (e) {
+        console.error(`[keys] 경고: vault.key 기록 후 부모 디렉터리 fsync 실패(${home}): ${e?.message || e} — 새 vault.key는 이미 기록됐습니다.`)
+      }
     } catch (err) {
+      if (fd >= 0) {
+        try { fs.closeSync(fd) } catch {}
+      }
       try { fs.rmSync(tmp, { force: true }) } catch {}
+      if (backupPath && err && typeof err === 'object') {
+        err.backupPath = backupPath
+      }
       throw err
     }
     const key = Buffer.from(hex, 'hex')
-    return opts?.withMeta ? { key, backupPath } : key
+    return opts?.withMeta ? { key, backupPath, oldKey } : key
   })
 }
 
@@ -455,12 +589,20 @@ export function writeEncryptedSeats(home, filePath, plainSeats, keyBuf = null) {
   const k = keyBuf || ensureVaultKey(home)
   const enc = {}
   for (const [roomId, map] of Object.entries(plainSeats || {})) {
-    if (!map || typeof map !== 'object') continue
-    const entries = Object.entries(map).filter(([, v]) => typeof v === 'string' && v.length > 0)
-    if (!entries.length) continue
-    enc[roomId] = {}
-    for (const [personName, code] of entries) {
-      enc[roomId][personName] = encryptSecret(code, k, seatCodeAad(roomId, personName))
+    // P2: 방 단위 비객체 값(문자열·숫자·null·배열)은 원본 그대로 보존한다(P0 readSeatsPreservingRaw와 일치).
+    if (!map || typeof map !== 'object' || Array.isArray(map)) {
+      if (enc[roomId] === undefined) enc[roomId] = map
+      continue
+    }
+    for (const [personName, code] of Object.entries(map)) {
+      // P2: 항목 단위 비문자열·빈 값도 원본 그대로 보존한다(복호화 시도 없이).
+      if (typeof code !== 'string' || !code.length) {
+        if (enc[roomId]?.[personName] === undefined) {
+          ;(enc[roomId] ??= {})[personName] = code
+        }
+        continue
+      }
+      ;(enc[roomId] ??= {})[personName] = encryptSecret(code, k, seatCodeAad(roomId, personName))
     }
   }
   atomicWrite0600(filePath, JSON.stringify(enc))
@@ -552,8 +694,9 @@ export function preparseRooms(home) {
 }
 
 export function rotateParticipantsAndSeats(home, port, keyBuf = null, opts = {}) {
-  const rooms = preparseRooms(home)
+  const rooms = opts.preParsedRooms ?? preparseRooms(home)
   const k = keyBuf || ensureVaultKey(home)
+  const fallbackKey = opts.oldVaultKey || null
   const roomsDir = path.join(home, 'rooms')
   fs.mkdirSync(roomsDir, { recursive: true, mode: 0o700 })
 
@@ -582,13 +725,7 @@ export function rotateParticipantsAndSeats(home, port, keyBuf = null, opts = {})
     pendingRoomWrites.push({ path: rf, content: JSON.stringify(r) })
   }
 
-  for (const w of pendingRoomWrites) {
-    opts.onBeforeWrite?.()
-    atomicWrite0600(w.path, w.content)
-    roomsRotated++
-  }
-
-  // Collect all harnesses that either already have a seat file or have an active tool participant
+  // Collect all harnesses and prepare seat reads/backups BEFORE mutating any room or seat file (nit4).
   const harnesses = new Set()
   for (const name of fs.readdirSync(home)) {
     const m = /^plugin-seats-([a-z0-9_-]+)\.json$/.exec(name)
@@ -598,31 +735,71 @@ export function rotateParticipantsAndSeats(home, port, keyBuf = null, opts = {})
     if (entry.harness) harnesses.add(entry.harness)
   }
 
-  const syncedSeatFiles = []
-  let totalSeatsSynced = 0
+  const pendingSeatWrites = []
   for (const harness of [...harnesses].sort()) {
     const sf = path.join(home, `plugin-seats-${harness}.json`)
+    const existing = {}
+    // P2: 방 단위 비객체·항목 단위 비문자열 값도 원본 그대로 보존한다(P0 readSeatsPreservingRaw의 rawEntries와 일치).
+    const rawPreserved = {}
     if (fs.existsSync(sf)) {
       const rawBuf = fs.readFileSync(sf)
       const trimmed = rawBuf.toString('utf8').trim()
       if (trimmed.length > 0) {
         let isCorrupt = false
+        let parsed = null
         try {
-          const parsed = JSON.parse(trimmed)
+          parsed = JSON.parse(trimmed)
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) isCorrupt = true
         } catch {
           isCorrupt = true
         }
-        if (isCorrupt) {
+        let undecryptableCount = 0
+        let anomalyCount = 0
+        if (!isCorrupt) {
+          for (const [roomId, map] of Object.entries(parsed)) {
+            if (!map || typeof map !== 'object' || Array.isArray(map)) {
+              rawPreserved[roomId] = map
+              anomalyCount++
+              continue
+            }
+            for (const [personName, val] of Object.entries(map)) {
+              if (typeof val !== 'string' || !val) {
+                ;(rawPreserved[roomId] ??= {})[personName] = val
+                anomalyCount++
+                continue
+              }
+              const aad = seatCodeAad(roomId, personName)
+              let decrypted = null
+              try {
+                decrypted = decryptMaybeLegacy(val, k, aad).value
+              } catch {
+                if (fallbackKey) {
+                  try {
+                    decrypted = decryptMaybeLegacy(val, fallbackKey, aad).value
+                  } catch {}
+                }
+              }
+              if (decrypted !== null) {
+                ;(existing[roomId] ??= {})[personName] = decrypted
+              } else {
+                undecryptableCount++
+              }
+            }
+          }
+        }
+        if (isCorrupt || undecryptableCount > 0 || anomalyCount > 0) {
           const backupPath = `${sf}.corrupt.${Date.now()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`
           atomicWrite0600(backupPath, rawBuf)
-          console.error(`[seats] 경고: 손상된 좌석 파일(${sf})을 백업(${backupPath}) 후 새 파일로 기록합니다.`)
+          const reasons = []
+          if (isCorrupt) reasons.push('손상된 좌석 파일')
+          if (undecryptableCount > 0) reasons.push(`복호화 불가 항목 ${undecryptableCount}건이 있는 좌석 파일`)
+          if (anomalyCount > 0) reasons.push(`비정상 항목 ${anomalyCount}건이 있는 좌석 파일`)
+          console.error(`[seats] 경고: ${reasons.join('·')}(${sf})을 백업(${backupPath}) 후 새 파일로 기록합니다.`)
         }
       }
     }
-    const existing = fs.existsSync(sf) ? readEncryptedSeats(home, sf, k) : {}
-    const next = {}
 
+    const next = {}
     // Keep & refresh any previously tracked seat that is still active in that room
     for (const [roomId, map] of Object.entries(existing)) {
       for (const personName of Object.keys(map)) {
@@ -640,9 +817,36 @@ export function rotateParticipantsAndSeats(home, port, keyBuf = null, opts = {})
       }
     }
 
+    // P2: 비정상 원본 값은 새 유효 코드로 덮이지 않는 한 그대로 되쓴다(활성 좌석이 우선한다).
+    for (const [roomId, val] of Object.entries(rawPreserved)) {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        if (next[roomId] === undefined) next[roomId] = val
+        continue
+      }
+      for (const [personName, rawVal] of Object.entries(val)) {
+        if (next[roomId]?.[personName] === undefined) {
+          ;(next[roomId] ??= {})[personName] = rawVal
+        }
+      }
+    }
+    pendingSeatWrites.push({ harness, sf, next })
+  }
+
+  for (const w of pendingRoomWrites) {
+    opts.onBeforeWrite?.()
+    atomicWrite0600(w.path, w.content)
+    opts.onAfterWrite?.()
+    roomsRotated++
+  }
+
+  const syncedSeatFiles = []
+  let totalSeatsSynced = 0
+  for (const { harness, sf, next } of pendingSeatWrites) {
     opts.onBeforeWrite?.()
     writeEncryptedSeats(home, sf, next, k)
-    const count = Object.values(next).reduce((acc, m) => acc + Object.keys(m).length, 0)
+    opts.onAfterWrite?.()
+    // P2: 방 단위 비객체 보존 값은 좌석 개수로 세지 않는다.
+    const count = Object.values(next).reduce((acc, m) => acc + (m && typeof m === 'object' && !Array.isArray(m) ? Object.keys(m).length : 0), 0)
     totalSeatsSynced += count
     syncedSeatFiles.push({ file: path.basename(sf), harness, seats: count })
   }
